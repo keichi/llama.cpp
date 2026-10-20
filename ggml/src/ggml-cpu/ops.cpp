@@ -4226,10 +4226,13 @@ static void ggml_compute_forward_rms_norm_f32(
     memcpy(&eps, dst_rms_norm->op_params, sizeof(float));
     GGML_ASSERT(eps >= 0.0f);
 
-    // TODO: optimize
+    // rows of all dims are shared out together: ne01 alone can be tiny (qwen4exp hc: [n_embd, 4, n_tokens])
     for (int64_t i03 = 0; i03 < ne03; i03++) {
         for (int64_t i02 = 0; i02 < ne02; i02++) {
-            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
+            for (int64_t i01 = 0; i01 < ne01; i01++) {
+                if (((i03*ne02 + i02)*ne01 + i01) % nth != ith) {
+                    continue;
+                }
                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
                 ggml_float sum = 0.0;
