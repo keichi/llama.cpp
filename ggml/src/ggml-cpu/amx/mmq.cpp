@@ -2487,10 +2487,11 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
         GGML_DISPATCH_QTYPES(TYPE, [&] {
             const int KB = K / blck_size;
             const int work = (int) n_batch * NB;
-            // aim for >= 4 items per thread so static partitioning stays balanced
-            const int target = 4 * params->nth;
-            if (work < target) {
-                KS = std::max(1, std::min((target + work - 1) / work, KB / 8));
+            // GGML_AMX_SPLITK = target work items per thread (default 4); 0 = split only when items < threads
+            static const int items_per_thread = getenv("GGML_AMX_SPLITK") ? atoi(getenv("GGML_AMX_SPLITK")) : 4;
+            const int target = std::max(1, items_per_thread) * params->nth;
+            if (items_per_thread == 0 ? work < params->nth : work < target) {
+                KS = std::max(1, std::min(items_per_thread == 0 ? params->nth / work : (target + work - 1) / work, KB / 8));
             }
         });
         // NOTE: one process-wide scratch buffer; fine while a single graph computes at a time
