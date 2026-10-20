@@ -2070,21 +2070,32 @@ static void ggml_compute_forward_concat_f32(
 
     const float * x;
 
-    // TODO: smarter multi-theading
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = ith; i2 < ne2; i2 += nth) {
-            for (int i1 = 0; i1 < ne1; i1++) {
-                for (int i0 = 0; i0 < ne0; i0++) {
-                    if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
-                        x = (const float *) ((const char *)src0->data + (i0       )*nb00 + (i1       )*nb01 + (i2       )*nb02 + (i3       )*nb03);
-                    } else {
-                        x = (const float *) ((const char *)src1->data + (i0 - o[0])*nb10 + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13);
-                    }
+    const int64_t nr  = ne1*ne2*ne3;
+    const int64_t TB  = 16;
+    const int64_t nbk = (nr + TB - 1)/TB;
+    const bool    cont0 = dim == 0 && nb00 == sizeof(float) && nb10 == sizeof(float) && nb0 == sizeof(float);
 
-                    float * y = (float *)((char *)dst->data + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
-
-                    *y = *x;
+    for (int64_t bk = ith; bk < nbk; bk += nth) {
+        const int64_t r0 = bk*TB;
+        const int64_t r1 = MIN(r0 + TB, nr);
+        if (cont0) {
+            for (int64_t r = r0; r < r1; r++) {
+                const int64_t i3 = r/(ne1*ne2), i2 = (r/ne1)%ne2, i1 = r%ne1;
+                float * y = (float *)((char *)dst->data + i1*nb1 + i2*nb2 + i3*nb3);
+                memcpy(y,        (const char *)src0->data + i1*nb01 + i2*nb02 + i3*nb03, ne00*sizeof(float));
+                memcpy(y + ne00, (const char *)src1->data + i1*nb11 + i2*nb12 + i3*nb13, ne10*sizeof(float));
+            }
+            continue;
+        }
+        for (int64_t i0 = 0; i0 < ne0; i0++) {
+            for (int64_t r = r0; r < r1; r++) {
+                const int64_t i3 = r/(ne1*ne2), i2 = (r/ne1)%ne2, i1 = r%ne1;
+                if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
+                    x = (const float *) ((const char *)src0->data + (i0       )*nb00 + (i1       )*nb01 + (i2       )*nb02 + (i3       )*nb03);
+                } else {
+                    x = (const float *) ((const char *)src1->data + (i0 - o[0])*nb10 + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13);
                 }
+                *(float *)((char *)dst->data + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3) = *x;
             }
         }
     }
