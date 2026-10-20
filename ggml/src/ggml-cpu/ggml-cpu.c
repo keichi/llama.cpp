@@ -3480,7 +3480,35 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
     return ggml_threadpool_new_impl(tpp, NULL, NULL);
 }
 
+static void ggml_cpu_dump_graph(const struct ggml_cgraph * g) {
+    static int calls = 0;
+    const char * f = getenv("GGML_CPU_DUMPGRAPH");
+    if (!f) return;
+    const char * en = getenv("GGML_CPU_DUMPGRAPH_N");
+    if (++calls != (en ? atoi(en) : 3)) return;
+    FILE * fp = fopen(f, "w");
+    if (!fp) return;
+    for (int i = 0; i < g->n_nodes; i++) {
+        const struct ggml_tensor * n = g->nodes[i];
+        fprintf(fp, "%d\t%s\t%s\t%s\t%lld\t%lld\t%lld\t%lld\t%zu\t%p", i,
+                n->op == GGML_OP_UNARY ? ggml_unary_op_name(ggml_get_unary_op(n)) : ggml_op_name(n->op),
+                n->name, ggml_type_name(n->type), (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2], (long long) n->ne[3],
+                ggml_nbytes(n), n->data);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            const struct ggml_tensor * sj = n->src[j];
+            int id = -1;
+            if (sj) { id = -2; for (int k = 0; k < i; k++) if (g->nodes[k] == sj) { id = k; break; } }
+            fprintf(fp, "\t%d", id);
+        }
+        int vid = -1;
+        if (n->view_src) { vid = -2; for (int k = 0; k < i; k++) if (g->nodes[k] == n->view_src) { vid = k; break; } }
+        fprintf(fp, "\t%d\t%d\n", vid, n->flags);
+    }
+    fclose(fp);
+}
+
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
+    ggml_cpu_dump_graph(cgraph);
     if (ggml_cpu_solo_bytes < 0) { const char * e = getenv("GGML_CPU_SOLO_BYTES"); ggml_cpu_solo_bytes = e ? atol(e) : 65536; }
     if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") != NULL; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); } }
     ggml_cpu_init();
