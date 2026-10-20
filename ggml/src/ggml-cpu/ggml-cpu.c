@@ -573,7 +573,12 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
+static _Thread_local int ggml_cpu_solo = 0;
+
 void ggml_barrier(struct ggml_threadpool * tp) {
+    if (ggml_cpu_solo) {
+        return;
+    }
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
         return;
@@ -3100,7 +3105,7 @@ static int ggml_cpu_try_fuse_ops(
 
 // opprof: per-op wall time seen by thread 0 (compute, and compute+barrier). Enable with GGML_CPU_OPPROF=1.
 #include <time.h>
-#define OPPROF_N (GGML_OP_COUNT + GGML_UNARY_OP_COUNT)
+#define OPPROF_N (GGML_OP_COUNT + GGML_UNARY_OP_COUNT + 1)
 static int    opprof_on = -1;
 static double opprof_comp[OPPROF_N], opprof_tot[OPPROF_N];
 static long   opprof_cnt[OPPROF_N];
@@ -3109,7 +3114,7 @@ static void opprof_dump(void) {
     double all = 0; for (int i = 0; i < OPPROF_N; i++) all += opprof_tot[i];
     fprintf(stderr, "\n==== opprof (thread 0) total %.3f s ====\n%-24s %10s %10s %10s %6s\n", all, "op", "count", "comp_s", "tot_s", "%");
     for (int i = 0; i < OPPROF_N; i++) if (opprof_cnt[i])
-        fprintf(stderr, "%-24s %10ld %10.3f %10.3f %6.1f\n", i < GGML_OP_COUNT ? ggml_op_name(i) : ggml_unary_op_name(i - GGML_OP_COUNT),
+        fprintf(stderr, "%-24s %10ld %10.3f %10.3f %6.1f\n", i < GGML_OP_COUNT ? ggml_op_name(i) : i == OPPROF_N - 1 ? "(solo-seg barrier)" : ggml_unary_op_name(i - GGML_OP_COUNT),
                 opprof_cnt[i], opprof_comp[i], opprof_tot[i], 100 * opprof_tot[i] / all);
 }
 #define OPPROF_W 512
@@ -3134,6 +3139,21 @@ static void opprof_dump_w(void) {
         fprintf(stderr, "%10ld %10.3f %10.3f  %s\n", opprof_wcnt[i], opprof_wcomp[i], opprof_wtot[i], opprof_wname[i]);
 }
 static int opprof_key(const struct ggml_tensor * n) { return n->op == GGML_OP_UNARY ? GGML_OP_COUNT + ggml_get_unary_op(n) : n->op; }
+
+static long ggml_cpu_solo_bytes = -1;
+// bytes a node touches; for GET_ROWS only the gathered rows count, not the whole table
+static bool ggml_cpu_node_is_solo(const struct ggml_tensor * n) {
+    if (ggml_cpu_solo_bytes <= 0) return false;
+    size_t b = ggml_nbytes(n);
+    for (int i = 0; i < GGML_MAX_SRC && n->src[i]; i++) {
+        if (i == 0 && n->op == GGML_OP_GET_ROWS) continue;
+        b += ggml_nbytes(n->src[i]);
+    }
+    return b <= (size_t) ggml_cpu_solo_bytes;
+}
+static bool ggml_cpu_node_skip(const struct ggml_tensor * n) {
+    return ggml_op_is_empty(n->op) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
+}
 
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
@@ -3178,6 +3198,37 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
         const int prof = state->ith == 0 && opprof_on > 0; const double pt0 = prof ? opprof_now() : 0; const int pk = opprof_key(node); const int pw = prof ? opprof_wkey(node) : -1;
+        if (params.nth > 1 && ggml_cpu_node_is_solo(node)) {
+            // extend the run over following small (or skipped) nodes; every thread computes the same end
+            int end = node_n;
+            while (end + 1 < cgraph->n_nodes && (ggml_cpu_node_skip(cgraph->nodes[end + 1]) || ggml_cpu_node_is_solo(cgraph->nodes[end + 1]))) {
+                end++;
+            }
+            if (state->ith == 0) {
+                struct ggml_compute_params p1 = params;
+                p1.nth = 1;
+                ggml_cpu_solo = 1;
+                for (int k = node_n; k <= end; k++) {
+                    struct ggml_tensor * nk = cgraph->nodes[k];
+                    if (ggml_cpu_node_skip(nk)) continue;
+                    const double q0 = prof ? opprof_now() : 0;
+                    ggml_compute_forward(&p1, nk);
+                    if (prof) { const double q = opprof_now() - q0; const int kk = opprof_key(nk); opprof_comp[kk] += q; opprof_tot[kk] += q; opprof_cnt[kk]++; }
+                }
+                ggml_cpu_solo = 0;
+            }
+            node_n = end;
+            if (state->ith == 0 && cplan->abort_callback && cplan->abort_callback(cplan->abort_callback_data)) {
+                atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
+                tp->ec = GGML_STATUS_ABORTED;
+            }
+            const double pb = prof ? opprof_now() : 0;
+            if (node_n + 1 < cgraph->n_nodes) {
+                ggml_barrier(state->threadpool);
+            }
+            if (prof) { opprof_tot[OPPROF_N - 1] += opprof_now() - pb; opprof_cnt[OPPROF_N - 1]++; }
+            continue;
+        }
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
         if (n_fused > 0) {
             node_n += n_fused;
@@ -3430,6 +3481,7 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
 }
 
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
+    if (ggml_cpu_solo_bytes < 0) { const char * e = getenv("GGML_CPU_SOLO_BYTES"); ggml_cpu_solo_bytes = e ? atol(e) : 65536; }
     if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") != NULL; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); } }
     ggml_cpu_init();
 
