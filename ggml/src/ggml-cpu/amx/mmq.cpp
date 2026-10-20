@@ -2481,14 +2481,16 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
         constexpr int BLOCK_N = TILE_N * kTilesN;
         const int NB = div_up(N, BLOCK_N);
 
-        // narrow N (e.g. qwen4exp hc [10240,320] -> 5 blocks) leaves most threads idle:
+        // few N blocks (e.g. qwen4exp hc [10240,320] -> 5 blocks) leave threads idle or unbalanced:
         // also split K into KS slices (>= 8 blocks each), write partial sums, reduce after a barrier
         int KS = 1;
         GGML_DISPATCH_QTYPES(TYPE, [&] {
             const int KB = K / blck_size;
             const int work = (int) n_batch * NB;
-            if (work < params->nth) {
-                KS = std::max(1, std::min(params->nth / work, KB / 8));
+            // aim for >= 4 items per thread so static partitioning stays balanced
+            const int target = 4 * params->nth;
+            if (work < target) {
+                KS = std::max(1, std::min((target + work - 1) / work, KB / 8));
             }
         });
         // NOTE: one process-wide scratch buffer; fine while a single graph computes at a time
