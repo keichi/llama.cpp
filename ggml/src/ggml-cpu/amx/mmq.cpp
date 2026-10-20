@@ -13,6 +13,7 @@
 #include <cstring>
 #include <algorithm>
 #include <type_traits>
+#include <vector>
 
 #if defined(__gnu_linux__)
 #include <sys/syscall.h>
@@ -1368,7 +1369,7 @@ struct tinygemm_kernel_vnni {};
 
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLOCK_K> {
-    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc) {
+    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc, int kb0 = 0, int kb1 = -1) {
 
         constexpr int COLS = BLOCK_N / 16;
         const int TILE_SIZE = TILE_N * sizeof(block_q4_0);
@@ -1426,7 +1427,7 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLO
             vc[col] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vsum), _mm512_mul_ps(vd0, vd1), vc[col]);
         };
 
-        for (int i = 0; i < KB; ++i) {
+        for (int i = kb0, ie = kb1 < 0 ? KB : kb1; i < ie; ++i) {
             Unroll<COLS>{}(compute, i);
         }
 
@@ -1440,7 +1441,7 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLO
 
 template <int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni<block_q8_1, block_q4_1, float, 1, BLOCK_N, BLOCK_K> {
-    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc) {
+    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc, int kb0 = 0, int kb1 = -1) {
 
         constexpr int COLS = BLOCK_N / 16;
         const int TILE_SIZE = TILE_N * sizeof(block_q4_1);
@@ -1491,7 +1492,7 @@ struct tinygemm_kernel_vnni<block_q8_1, block_q4_1, float, 1, BLOCK_N, BLOCK_K> 
             vc[col] = _mm512_fmadd_ps(vm0, vs1, vc[col]);
         };
 
-        for (int i = 0; i < KB; ++i) {
+        for (int i = kb0, ie = kb1 < 0 ? KB : kb1; i < ie; ++i) {
             Unroll<COLS>{}(compute, i);
         }
 
@@ -1505,7 +1506,7 @@ struct tinygemm_kernel_vnni<block_q8_1, block_q4_1, float, 1, BLOCK_N, BLOCK_K> 
 
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni<block_q8_0, block_q8_0, float, BLOCK_M, BLOCK_N, BLOCK_K> {
-    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc) {
+    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc, int kb0 = 0, int kb1 = -1) {
 
         constexpr int COLS = BLOCK_N / 16;
         const int TILE_SIZE = TILE_N * sizeof(block_q8_0) + TILE_N * sizeof(int32_t);
@@ -1562,7 +1563,7 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q8_0, float, BLOCK_M, BLOCK_N, BLO
             vc[col] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vsum), _mm512_mul_ps(vd0, vd1), vc[col]);
         };
 
-        for (int i = 0; i < KB; ++i) {
+        for (int i = kb0, ie = kb1 < 0 ? KB : kb1; i < ie; ++i) {
             Unroll<COLS>{}(compute, i);
         }
 
@@ -1576,7 +1577,7 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q8_0, float, BLOCK_M, BLOCK_N, BLO
 
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni<block_q8_K, block_q4_K, float, BLOCK_M, BLOCK_N, BLOCK_K> {
-    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc) {
+    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc, int kb0 = 0, int kb1 = -1) {
 
         constexpr int COLS = BLOCK_N / 16;
         const int TILE_SIZE = TILE_N * sizeof(block_q4_K) + TILE_N * 4;
@@ -1662,7 +1663,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_q4_K, float, BLOCK_M, BLOCK_N, BLO
             vc[col] = _mm512_fnmadd_ps(_mm512_cvtepi32_ps(acc_m), _mm512_mul_ps(vdmin, vd1), vc[col]);
         };
 
-        for (int i = 0; i < KB; ++i) {
+        for (int i = kb0, ie = kb1 < 0 ? KB : kb1; i < ie; ++i) {
             Unroll<COLS>{}(compute, i);
         }
 
@@ -1676,7 +1677,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_q4_K, float, BLOCK_M, BLOCK_N, BLO
 
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni<block_q8_K, block_q5_K, float, BLOCK_M, BLOCK_N, BLOCK_K> {
-    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc) {
+    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc, int kb0 = 0, int kb1 = -1) {
 
         constexpr int COLS = BLOCK_N / 16;
         const int TILE_SIZE = TILE_N * sizeof(block_q5_K) + TILE_N * 4;
@@ -1768,7 +1769,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_q5_K, float, BLOCK_M, BLOCK_N, BLO
             vc[col] = _mm512_fnmadd_ps(_mm512_cvtepi32_ps(acc_m), _mm512_mul_ps(vdmin, vd1), vc[col]);
         };
 
-        for (int i = 0; i < KB; ++i) {
+        for (int i = kb0, ie = kb1 < 0 ? KB : kb1; i < ie; ++i) {
             Unroll<COLS>{}(compute, i);
         }
 
@@ -1782,7 +1783,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_q5_K, float, BLOCK_M, BLOCK_N, BLO
 
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni<block_q8_K, block_q6_K, float, BLOCK_M, BLOCK_N, BLOCK_K> {
-    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc) {
+    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc, int kb0 = 0, int kb1 = -1) {
 
         constexpr int COLS = BLOCK_N / 16;
         const int TILE_SIZE = TILE_N * sizeof(block_q6_K);
@@ -1878,7 +1879,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_q6_K, float, BLOCK_M, BLOCK_N, BLO
             vc[col] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), _mm512_mul_ps(vd0, vd1), vc[col]);
         };
 
-        for (int i = 0; i < KB; ++i) {
+        for (int i = kb0, ie = kb1 < 0 ? KB : kb1; i < ie; ++i) {
             Unroll<COLS>{}(compute, i);
         }
 
@@ -1892,7 +1893,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_q6_K, float, BLOCK_M, BLOCK_N, BLO
 
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni<block_q8_K, block_iq4_xs, float, BLOCK_M, BLOCK_N, BLOCK_K> {
-    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc) {
+    static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc, int kb0 = 0, int kb1 = -1) {
 
         constexpr int COLS = BLOCK_N / 16;
         const int TILE_SIZE = TILE_N * sizeof(block_iq4_xs) + TILE_N * 2;
@@ -1975,7 +1976,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_iq4_xs, float, BLOCK_M, BLOCK_N, B
             vc[col] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), _mm512_mul_ps(vd0, vd1), vc[col]);
         };
 
-        for (int i = 0; i < KB; ++i) {
+        for (int i = kb0, ie = kb1 < 0 ? KB : kb1; i < ie; ++i) {
             Unroll<COLS>{}(compute, i);
         }
 
@@ -1991,7 +1992,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_iq4_xs, float, BLOCK_M, BLOCK_N, B
     tinygemm_kernel_vnni<vec_dot_type, type, float, 1, NB_SIZE, blck_size>::apply(             \
         KB, wdata_batch,                                                                       \
         (const char *)src0->data + src0_offset + PACKED_INDEX(nb * kTilesN, 0, KB, TILE_SIZE), \
-        (float *)((char *) dst->data + dst_offset) + nb_start, ldc)
+        out_c, ldc, kb0, kb1)
 
 template <typename TA, typename TB, typename TC, int BLOCK_K,
           typename std::enable_if<!is_type_qkk<TB>::value, int>::type = 0>
@@ -2442,14 +2443,36 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
         constexpr int BLOCK_N = TILE_N * kTilesN;
         const int NB = div_up(N, BLOCK_N);
 
-        parallel_for_ggml(params, n_batch * NB, [&](int begin, int end) {
+        // narrow N (e.g. qwen4exp hc [10240,320] -> 5 blocks) leaves most threads idle:
+        // also split K into KS slices (>= 8 blocks each), write partial sums, reduce after a barrier
+        int KS = 1;
+        GGML_DISPATCH_QTYPES(TYPE, [&] {
+            const int KB = K / blck_size;
+            const int work = (int) n_batch * NB;
+            if (work < params->nth) {
+                KS = std::max(1, std::min(params->nth / work, KB / 8));
+            }
+        });
+        // NOTE: one process-wide scratch buffer; fine while a single graph computes at a time
+        static std::vector<float> partial;
+        if (KS > 1) {
+            if (params->ith == 0 && partial.size() < (size_t) KS * n_batch * N) {
+                partial.resize((size_t) KS * n_batch * N);
+            }
+            ggml_barrier(params->threadpool);
+        }
+
+        parallel_for_ggml(params, n_batch * NB * KS, [&](int begin, int end) {
             GGML_DISPATCH_QTYPES(TYPE, [&] {
                 const int KB = K / blck_size;
                 const int TILE_SIZE = get_tile_size<type>();
                 const int row_size_A = KB * sizeof(vec_dot_type);
                 for (int i = begin; i < end; ++i) {
-                    int batch_idx = i / NB;
-                    int nb = i % NB;
+                    int ks = i % KS;
+                    int batch_idx = (i / KS) / NB;
+                    int nb = (i / KS) % NB;
+                    int kb0 = (int) ((int64_t) ks * KB / KS);
+                    int kb1 = (int) ((int64_t) (ks + 1) * KB / KS);
 
                     int64_t src0_offset = 0;
                     int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
@@ -2457,6 +2480,8 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
 
                     int nb_start = nb * BLOCK_N;
                     int nb_size = std::min(BLOCK_N, N - nb_start); // 32, 64, 96
+                    float * out_c = KS > 1 ? partial.data() + ((size_t) ks * n_batch + batch_idx) * N + nb_start
+                                           : (float *)((char *) dst->data + dst_offset) + nb_start;
 
                     switch (nb_size) {
                         //case 160: LAUNCH_TINYGEMM_KERNEL_VNNI(160); break;
@@ -2469,6 +2494,19 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                 }
             });
         });
+        if (KS > 1) {
+            ggml_barrier(params->threadpool);
+            parallel_for_ggml(params, n_batch * N, [&](int begin, int end) {
+                for (int j = begin; j < end; ++j) {
+                    const int64_t batch_idx = j / N, n = j % N;
+                    float acc = 0.0f;
+                    for (int ks = 0; ks < KS; ++ks) {
+                        acc += partial[((size_t) ks * n_batch + batch_idx) * N + n];
+                    }
+                    ((float *)((char *) dst->data + ggml_batch_offset(dst, batch_idx, ne2)))[n] = acc;
+                }
+            });
+        }
         return;
     }
 
