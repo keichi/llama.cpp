@@ -2284,7 +2284,7 @@ size_t ggml_backend_amx_get_alloc_size(const struct ggml_tensor * tensor) {
     };
 
     if (qtype_has_amx_kernels(TYPE)) {
-        return get_tensor_size();
+        return get_tensor_size() * tensor->ne[2]; // ne2 > 1: MoE experts, packed one after another
     } else {
         // for f16, bf16 we don't do packing
         return ggml_nbytes(tensor);
@@ -2301,7 +2301,11 @@ void ggml_backend_amx_convert_weight(struct ggml_tensor * tensor, const void * d
     const int N = tensor->ne[1]; // ne1: out_features
 
     GGML_DISPATCH_QTYPES(TYPE, [&] {
-        convert_B_packed_format<type, blck_size>((void *)((char *)tensor->data + offset), (const type *)data, N, K);
+        const size_t packed_size = (size_t) N * get_row_size<type, blck_size>(K);
+        for (int64_t e = 0; e < tensor->ne[2]; ++e) {
+            convert_B_packed_format<type, blck_size>((char *)tensor->data + e * packed_size,
+                (const type *)((const char *)data + e * tensor->nb[2]), N, K);
+        }
     });
 }
 
@@ -2312,8 +2316,42 @@ inline int64_t ggml_batch_offset(const ggml_tensor * t, int64_t batch_idx, int64
     return i3 * t->nb[3] + i2 * t->nb[2];
 }
 
+// MUL_MAT_ID work space: rows (expert slot, token) are grouped by expert, then
+//   qa     [R, row_size_A]  quantized activations in expert order
+//   c      [R, N] float     results in expert order, scattered to dst at the end
+//   counts [E], offs [E+1]  rows per expert and prefix sums
+//   rows   [R]              flattened (token * n_used + slot) of each grouped row
+//   items  [E+1] int64      prefix sums of work items (row block x col block) per expert
+struct amx_mmid_layout {
+    size_t qa, c, counts, offs, rows, items, total;
+};
+
+static amx_mmid_layout amx_mmid_get_layout(const struct ggml_tensor * dst, size_t row_size_A) {
+    const size_t E = dst->src[0]->ne[2];
+    const size_t R = dst->ne[1] * dst->ne[2];
+    const size_t N = dst->ne[0];
+    amx_mmid_layout L;
+    L.qa     = 0;
+    L.c      = GGML_PAD(L.qa     + R * row_size_A,       64);
+    L.counts = GGML_PAD(L.c      + R * N * sizeof(float), 64);
+    L.offs   = GGML_PAD(L.counts + E * sizeof(int32_t),   64);
+    L.rows   = GGML_PAD(L.offs   + (E + 1) * sizeof(int32_t), 64);
+    L.items  = GGML_PAD(L.rows   + R * sizeof(int32_t),   64);
+    L.total  = L.items + (E + 1) * sizeof(int64_t);
+    return L;
+}
+
 size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
     struct ggml_tensor * src0 = dst->src[0];
+
+    if (dst->op == GGML_OP_MUL_MAT_ID) {
+        const enum ggml_type TYPE = src0->type;
+        size_t size = 0;
+        GGML_DISPATCH_QTYPES(TYPE, [&] {
+            size = amx_mmid_get_layout(dst, src0->ne[0] / blck_size * sizeof(vec_dot_type)).total;
+        });
+        return size;
+    }
 
     const enum ggml_type TYPE = src0->type;
 
@@ -2545,6 +2583,120 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                     wdata_batch + mb_start * row_size_A,
                     (const char *)src0->data + src0_offset + PACKED_INDEX(nb * 2, 0, KB, TILE_SIZE),
                     (float *)((char *) dst->data + dst_offset) + mb_start * ldc + nb_start, ldc);
+            }
+        });
+    });
+}
+
+// MoE expert matmul: dst[:, slot, t] = W[ids[slot, t]] @ src1[:, slot % ne11, t]
+// src0: experts {K, N, E} packed per expert, src1: {K, ne11, n_tokens} f32, ids: {n_used, n_tokens} i32
+void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const struct ggml_tensor * ids  = dst->src[2];
+
+    const enum ggml_type TYPE = src0->type;
+    const int K      = src0->ne[0];
+    const int N      = src0->ne[1];
+    const int E      = src0->ne[2];
+    const int n_used = ids->ne[0];
+    const int n_tok  = ids->ne[1];
+    const int R      = n_used * n_tok;
+
+    GGML_DISPATCH_QTYPES(TYPE, [&] {
+        const int KB          = K / blck_size;
+        const int TILE_SIZE   = get_tile_size<type>();
+        const int row_size_A  = KB * sizeof(vec_dot_type);
+        const size_t packed_size = (size_t) N * get_row_size<type, blck_size>(K);
+
+        const amx_mmid_layout L = amx_mmid_get_layout(dst, row_size_A);
+        char    * wdata  = (char *) params->wdata;
+        char    * qa     = wdata + L.qa;
+        float   * c      = (float   *) (wdata + L.c);
+        int32_t * counts = (int32_t *) (wdata + L.counts);
+        int32_t * offs   = (int32_t *) (wdata + L.offs);
+        int32_t * rows   = (int32_t *) (wdata + L.rows);
+        int64_t * items  = (int64_t *) (wdata + L.items);
+        GGML_ASSERT(params->wsize >= L.total);
+
+        // one row (M == 1): VNNI kernel over 64 columns; more rows: AMX tiles of 32 x 32
+        auto block_n = [&](int m) { return m == 1 && N % 64 == 0 ? 64 : 32; };
+        constexpr int BLOCK_M = TILE_M * 2;
+
+        if (params->ith == 0) {
+            memset(counts, 0, E * sizeof(int32_t));
+            for (int t = 0; t < n_tok; ++t) {
+                const int32_t * id = (const int32_t *) ((const char *) ids->data + t * ids->nb[1]);
+                for (int s = 0; s < n_used; ++s) {
+                    GGML_ASSERT(id[s] >= 0 && id[s] < E);
+                    counts[id[s]]++;
+                }
+            }
+            offs[0]  = 0;
+            items[0] = 0;
+            for (int e = 0; e < E; ++e) {
+                offs[e + 1]  = offs[e] + counts[e];
+                items[e + 1] = items[e] + (counts[e] ? (int64_t) div_up(counts[e], BLOCK_M) * (N / block_n(counts[e])) : 0);
+            }
+            std::vector<int32_t> cur(offs, offs + E);
+            for (int t = 0; t < n_tok; ++t) {
+                const int32_t * id = (const int32_t *) ((const char *) ids->data + t * ids->nb[1]);
+                for (int s = 0; s < n_used; ++s) {
+                    rows[cur[id[s]]++] = t * n_used + s;
+                }
+            }
+        }
+        ggml_barrier(params->threadpool);
+
+        // quantize activations in expert order
+        parallel_for_ggml(params, R, [&](int begin, int end) {
+            for (int r = begin; r < end; ++r) {
+                const int t = rows[r] / n_used, s = rows[r] % n_used;
+                const float * a = (const float *) ((const char *) src1->data + (s % src1->ne[1]) * src1->nb[1] + t * src1->nb[2]);
+                from_float<vec_dot_type>(a, qa + (size_t) r * row_size_A, K);
+            }
+        });
+        ggml_barrier(params->threadpool);
+
+        // (expert, row block, col block) work items
+        parallel_for_ggml(params, (int) items[E], [&](int begin, int end) {
+            if (begin >= end) {
+                return;
+            }
+            ggml_tile_config_init();
+            int e = (int) (std::upper_bound(items, items + E + 1, (int64_t) begin) - items) - 1;
+            for (int i = begin; i < end; ++i) {
+                while (items[e + 1] <= i) {
+                    ++e;
+                }
+                const int M  = counts[e];
+                const int BN = block_n(M);
+                const int NB = N / BN;
+                const int mb = (int) (i - items[e]) / NB;
+                const int nb = (int) (i - items[e]) % NB;
+                const int r0 = offs[e] + mb * BLOCK_M;
+
+                const char * A = qa + (size_t) r0 * row_size_A;
+                const char * B = (const char *) src0->data + e * packed_size + PACKED_INDEX(nb * (BN / TILE_N), 0, KB, TILE_SIZE);
+                float      * C = c + (size_t) r0 * N + nb * BN;
+                if (M == 1) {
+                    if (BN == 64) {
+                        tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 64, blck_size>::apply(KB, A, B, C, N);
+                    } else {
+                        tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 32, blck_size>::apply(KB, A, B, C, N);
+                    }
+                } else {
+                    tinygemm_kernel_amx<vec_dot_type, type, float, blck_size>(std::min(BLOCK_M, offs[e + 1] - r0), BN, KB, A, B, C, N);
+                }
+            }
+        });
+        ggml_barrier(params->threadpool);
+
+        // scatter back to dst[:, slot, t]
+        parallel_for_ggml(params, R, [&](int begin, int end) {
+            for (int r = begin; r < end; ++r) {
+                const int t = rows[r] / n_used, s = rows[r] % n_used;
+                memcpy((char *) dst->data + s * dst->nb[1] + t * dst->nb[2], c + (size_t) r * N, N * sizeof(float));
             }
         });
     });

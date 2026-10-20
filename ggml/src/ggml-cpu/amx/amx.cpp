@@ -31,6 +31,10 @@ class tensor_traits : public ggml::cpu::tensor_traits {
             ggml_backend_amx_mul_mat(params, op);
             return true;
         }
+        if (op->op == GGML_OP_MUL_MAT_ID) {
+            ggml_backend_amx_mul_mat_id(params, op);
+            return true;
+        }
         return false;
     }
 };
@@ -143,7 +147,7 @@ static size_t ggml_backend_amx_buffer_type_get_alignment(ggml_backend_buffer_typ
 namespace ggml::cpu::amx {
 class extra_buffer_type : ggml::cpu::extra_buffer_type {
     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
-        if (op->op != GGML_OP_MUL_MAT) {
+        if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) {
             return false;
         }
         auto * src0 = op->src[0];
@@ -152,9 +156,14 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
         if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) {
             return false;
         }
-        // packing (get_alloc_size / convert_weight) only handles a single 2D matrix,
-        // which ggml_backend_amx_mul_mat broadcasts over the batch dims of src1
-        if (src0->ne[2] != 1 || src0->ne[3] != 1) {
+        if (op->op == GGML_OP_MUL_MAT_ID) {
+            // experts {K, N, E} are packed one matrix per expert; f16 has no MUL_MAT_ID path
+            if (src0->ne[3] != 1 || src0->type == GGML_TYPE_F16 || op->src[2]->type != GGML_TYPE_I32) {
+                return false;
+            }
+        } else if (src0->ne[2] != 1 || src0->ne[3] != 1) {
+            // packing (get_alloc_size / convert_weight) only handles a single 2D matrix,
+            // which ggml_backend_amx_mul_mat broadcasts over the batch dims of src1
             return false;
         }
         if (!src0->buffer || src0->buffer->buft != ggml_backend_amx_buffer_type()) {
@@ -195,7 +204,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
     }
 
     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
-        if (op->op == GGML_OP_MUL_MAT && op->src[0]->buffer &&
+        if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) && op->src[0]->buffer &&
             op->src[0]->buffer->buft == ggml_backend_amx_buffer_type()) {
             return (ggml::cpu::tensor_traits *) op->src[0]->extra;
         }
