@@ -1988,6 +1988,63 @@ struct tinygemm_kernel_vnni<block_q8_K, block_iq4_xs, float, BLOCK_M, BLOCK_N, B
     }
 };
 
+// Q8_0 x Q8_0 for 2..4 activation rows on AVX512-VNNI: each B chunk is loaded once and reused for
+// every row, so small M (MTP verification, small batches) stays memory bound like M == 1.
+template <int MR, int COLS>
+static void tinygemm_kernel_vnni_q8_0_mrows(int KB, int kb0, int kb1, const block_q8_0 * RESTRICT A,
+                                           const char * RESTRICT B, float * RESTRICT C, int ldc) {
+    const int TILE_SIZE = TILE_N * sizeof(block_q8_0) + TILE_N * sizeof(int32_t);
+    const __m512i off = _mm512_set1_epi8(static_cast<char>(0x80));
+    __m512 vc[MR][COLS];
+    for (int m = 0; m < MR; ++m) {
+        for (int c = 0; c < COLS; ++c) {
+            vc[m][c] = _mm512_setzero_ps();
+        }
+    }
+    for (int i = kb0; i < kb1; ++i) {
+        __m512 vd1[MR];
+        for (int m = 0; m < MR; ++m) {
+            vd1[m] = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(A[m * KB + i].d));
+        }
+        for (int c = 0; c < COLS; ++c) {
+            const char * b_ptr = B + PACKED_INDEX(c, i, KB, TILE_SIZE);
+            __m512i vsum[MR];
+            for (int m = 0; m < MR; ++m) {
+                vsum[m] = _mm512_setzero_si512();
+            }
+            for (int k = 0; k < 8; ++k) {
+                const __m512i vb = _mm512_loadu_si512((const __m512i *)(b_ptr + k * 64));
+                for (int m = 0; m < MR; ++m) {
+                    // a + 128 as u8 (dpbusd is u8 x s8); 128 * sum(b) is the packed compensation
+                    const __m512i va = _mm512_add_epi8(_mm512_set1_epi32(reinterpret_cast<const int32_t *>(A[m * KB + i].qs)[k]), off);
+                    vsum[m] = _mm512_dpbusd_epi32(vsum[m], va, vb);
+                }
+            }
+            const __m512  vd0   = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(b_ptr + TILE_N * TILE_K)));
+            const __m512i vcomp = _mm512_loadu_si512((const __m512i *)(b_ptr + TILE_N * TILE_K + TILE_N * sizeof(ggml_half)));
+            for (int m = 0; m < MR; ++m) {
+                vc[m][c] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(vsum[m], vcomp)), _mm512_mul_ps(vd0, vd1[m]), vc[m][c]);
+            }
+        }
+    }
+    for (int m = 0; m < MR; ++m) {
+        for (int c = 0; c < COLS; ++c) {
+            _mm512_storeu_ps(C + m * ldc + c * 16, vc[m][c]);
+        }
+    }
+}
+
+template <int COLS>
+static void tinygemm_kernel_vnni_q8_0_m(int M, int KB, int kb0, int kb1, const void * A, const char * B, float * C, int ldc) {
+    const block_q8_0 * a = static_cast<const block_q8_0 *>(A);
+    switch (M) {
+        case 2: tinygemm_kernel_vnni_q8_0_mrows<2, COLS>(KB, kb0, kb1, a, B, C, ldc); break;
+        case 3: tinygemm_kernel_vnni_q8_0_mrows<3, COLS>(KB, kb0, kb1, a, B, C, ldc); break;
+        case 4: tinygemm_kernel_vnni_q8_0_mrows<4, COLS>(KB, kb0, kb1, a, B, C, ldc); break;
+        default: GGML_ABORT("unexpected M");
+    }
+}
+
 #define LAUNCH_TINYGEMM_KERNEL_VNNI(NB_SIZE)                                                   \
     tinygemm_kernel_vnni<vec_dot_type, type, float, 1, NB_SIZE, blck_size>::apply(             \
         KB, wdata_batch,                                                                       \
@@ -2475,7 +2532,8 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
 
     ggml_barrier(params->threadpool);
 
-    if (M == 1) {
+    // M == 1, or 2..4 rows of Q8_0 (VNNI multi-row kernel): N blocks of 64, K optionally split
+    if (M == 1 || (M <= 4 && TYPE == GGML_TYPE_Q8_0 && N % 64 == 0)) {
         // MB = 1 and handle 8 tiles in each block
         constexpr int kTilesN = 4;
         constexpr int BLOCK_N = TILE_N * kTilesN;
@@ -2497,8 +2555,8 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
         // NOTE: one process-wide scratch buffer; fine while a single graph computes at a time
         static std::vector<float> partial;
         if (KS > 1) {
-            if (params->ith == 0 && partial.size() < (size_t) KS * n_batch * N) {
-                partial.resize((size_t) KS * n_batch * N);
+            if (params->ith == 0 && partial.size() < (size_t) KS * n_batch * M * N) {
+                partial.resize((size_t) KS * n_batch * M * N);
             }
             ggml_barrier(params->threadpool);
         }
@@ -2517,12 +2575,21 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
 
                     int64_t src0_offset = 0;
                     int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
-                    const char * wdata_batch = (const char *)wdata + batch_idx * row_size_A;
+                    const char * wdata_batch = (const char *)wdata + batch_idx * M * row_size_A;
 
                     int nb_start = nb * BLOCK_N;
                     int nb_size = std::min(BLOCK_N, N - nb_start); // 32, 64, 96
-                    float * out_c = KS > 1 ? partial.data() + ((size_t) ks * n_batch + batch_idx) * N + nb_start
+                    float * out_c = KS > 1 ? partial.data() + ((size_t) ks * n_batch + batch_idx) * M * N + nb_start
                                            : (float *)((char *) dst->data + dst_offset) + nb_start;
+                    const int ldc_c = KS > 1 ? N : ldc;
+
+                    if (M > 1) {
+                        if constexpr (std::is_same<type, block_q8_0>::value) {
+                            tinygemm_kernel_vnni_q8_0_m<kTilesN>(M, KB, kb0, kb1, wdata_batch,
+                                (const char *)src0->data + PACKED_INDEX(nb * kTilesN, 0, KB, TILE_SIZE), out_c, ldc_c);
+                        }
+                        continue;
+                    }
 
                     switch (nb_size) {
                         //case 160: LAUNCH_TINYGEMM_KERNEL_VNNI(160); break;
@@ -2537,14 +2604,14 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
         });
         if (KS > 1) {
             ggml_barrier(params->threadpool);
-            parallel_for_ggml(params, n_batch * N, [&](int begin, int end) {
+            parallel_for_ggml(params, n_batch * M * N, [&](int begin, int end) {
                 for (int j = begin; j < end; ++j) {
-                    const int64_t batch_idx = j / N, n = j % N;
+                    const int64_t batch_idx = j / ((int64_t) M * N), m = (j / N) % M, n = j % N;
                     float acc = 0.0f;
                     for (int ks = 0; ks < KS; ++ks) {
-                        acc += partial[((size_t) ks * n_batch + batch_idx) * N + n];
+                        acc += partial[(((size_t) ks * n_batch + batch_idx) * M + m) * N + n];
                     }
-                    ((float *)((char *) dst->data + ggml_batch_offset(dst, batch_idx, ne2)))[n] = acc;
+                    ((float *)((char *) dst->data + ggml_batch_offset(dst, batch_idx, ne2)))[m * ldc + n] = acc;
                 }
             });
         }
@@ -2623,7 +2690,7 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
         GGML_ASSERT(params->wsize >= L.total);
 
         // one row (M == 1): VNNI kernel over 64 columns; more rows: AMX tiles of 32 x 32
-        auto block_n = [&](int m) { return m == 1 && N % 64 == 0 ? 64 : 32; };
+        auto block_n = [&](int m) { return (m == 1 || (m <= 4 && TYPE == GGML_TYPE_Q8_0)) && N % 64 == 0 ? 64 : 32; };
         constexpr int BLOCK_M = TILE_M * 2;
 
         if (params->ith == 0) {
@@ -2687,6 +2754,10 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
                         tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 64, blck_size>::apply(KB, A, B, C, N);
                     } else {
                         tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 32, blck_size>::apply(KB, A, B, C, N);
+                    }
+                } else if (BN == 64) {
+                    if constexpr (std::is_same<type, block_q8_0>::value) {
+                        tinygemm_kernel_vnni_q8_0_m<4>(M, KB, 0, KB, A, B, C, N);
                     }
                 } else {
                     tinygemm_kernel_amx<vec_dot_type, type, float, blck_size>(std::min(BLOCK_M, offs[e + 1] - r0), BN, KB, A, B, C, N);
