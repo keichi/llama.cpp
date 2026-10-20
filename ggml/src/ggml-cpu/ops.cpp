@@ -5431,14 +5431,18 @@ static void ggml_compute_forward_get_rows_f32(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
+    // work items = rows x column chunks; chunk columns only when rows < threads (>= 4096 floats per chunk)
+    const int64_t nck = nr >= nth ? 1 : MAX(1, MIN((nth + nr - 1)/nr, nc/4096));
+    const int64_t ncs = (nc + nck - 1)/nck;
+    const int64_t nw  = nr*nck;
+    const int64_t dw  = (nw + nth - 1)/nth;
+    const int64_t iw0 = dw*ith;
+    const int64_t iw1 = MIN(iw0 + dw, nw);
 
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
-
-    for (int64_t i = ir0; i < ir1; ++i) {
+    for (int64_t w = iw0; w < iw1; ++w) {
+        const int64_t i   = w/nck;
+        const int64_t c0  = (w%nck)*ncs;
+        const int64_t c1  = MIN(c0 + ncs, nc);
         const int64_t i12 = i/(ne11*ne10);
         const int64_t i11 = (i - i12*ne11*ne10)/ne10;
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
@@ -5446,9 +5450,9 @@ static void ggml_compute_forward_get_rows_f32(
 
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
-        ggml_vec_cpy_f32(nc,
-                (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3),
-                (float *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03));
+        ggml_vec_cpy_f32(c1 - c0,
+                (float *) ((char *)  dst->data + i10*nb1  + i11*nb2  + i12*nb3) + c0,
+                (float *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03) + c0);
     }
 }
 
