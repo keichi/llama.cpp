@@ -543,6 +543,9 @@ void ggml_cpu_amx_moe_shared(const struct ggml_compute_params * params, struct g
 // AMX-BF16 prefill flash attention, see amx/mmq.cpp (0 = not handled)
 size_t ggml_cpu_amx_fa_wsize(const struct ggml_tensor * dst, int nth);
 int    ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+// f32 x f32 prefill matmul on AMX-BF16 with hi/lo split (0 = not handled)
+size_t ggml_cpu_amx_mm_f32_wsize(const struct ggml_tensor * dst);
+int    ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);

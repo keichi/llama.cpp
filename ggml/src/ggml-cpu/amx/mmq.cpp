@@ -4099,4 +4099,109 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
     return 1;
 }
 
+
+// f32 x f32 prefill matmul (qwen4exp router ffn_gate_inp [2560 -> 512]) on AMX-BF16 with near-f32 precision: both
+// operands split into bf16 hi + lo, C = Ahi Bhi + Ahi Blo + Alo Bhi (3 products, fp32 accumulation).
+// GGML_CPU_F32_AMX=0 disables (A/B: f32amx)
+static bool amx_mm_f32_ok(const struct ggml_tensor * dst) {
+    const struct ggml_tensor * a = dst->src[0], * b = dst->src[1];
+    static const int env = getenv("GGML_CPU_F32_AMX") ? atoi(getenv("GGML_CPU_F32_AMX")) : 1;
+    return env && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 && a->ne[0] % 32 == 0 && a->ne[1] % 32 == 0 &&
+        b->ne[1] >= 32 && a->nb[0] == 4 && b->nb[0] == 4 && dst->nb[0] == 4;
+}
+
+extern "C" size_t ggml_cpu_amx_mm_f32_wsize(const struct ggml_tensor * dst) {
+    if (!amx_mm_f32_ok(dst)) return 0;
+    const int64_t K = dst->src[0]->ne[0], N = dst->src[0]->ne[1], Mp = GGML_PAD(dst->src[1]->ne[1], 32);
+    return (size_t) 2 * (Mp + N) * K * sizeof(ggml_bf16_t) + 64;
+}
+
+static inline __m512 amx_bf16_lo_f32(__m512i w) {  // first 16 bf16 of w -> f32
+    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(w)), 16));
+}
+static inline __m512 amx_bf16_hi_f32(__m512i w) {  // last 16 bf16 of w -> f32
+    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(w, 1)), 16));
+}
+
+extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    if (!amx_mm_f32_ok(dst) || !ggml_cpu_ab_pick("f32amx", 1)) return 0;
+    if (params->wsize < ggml_cpu_amx_mm_f32_wsize(dst)) return 0;
+    const struct ggml_tensor * W = dst->src[0], * X = dst->src[1];
+    const int64_t K = W->ne[0], N = W->ne[1], M = X->ne[1], Mp = GGML_PAD(M, 32), KB = K / 32, NBc = N / 32, MB = Mp / 32;
+    ggml_bf16_t * Ah = (ggml_bf16_t *) GGML_PAD((uintptr_t) params->wdata, 64);
+    ggml_bf16_t * Al = Ah + (size_t) Mp * K;
+    ggml_bf16_t * Bs = Al + (size_t) Mp * K;  // per strip: [hi, lo][2 tiles][KB][512]
+    const size_t strip = (size_t) 2 * 2 * KB * 512;
+    const __m512i col_idx = _mm512_set_epi32(15 * 16, 14 * 16, 13 * 16, 12 * 16, 11 * 16, 10 * 16, 9 * 16, 8 * 16,
+                                             7 * 16, 6 * 16, 5 * 16, 4 * 16, 3 * 16, 2 * 16, 16, 0);
+    {
+        // A rows and B columns, split into bf16 hi / lo
+        int ib, ie;
+        balance211((int) (Mp + N), params->nth, params->ith, ib, ie);
+        for (int i = ib; i < ie; ++i) {
+            if (i < Mp) {
+                ggml_bf16_t * ah = Ah + (size_t) i * K, * al = Al + (size_t) i * K;
+                if (i >= M) { memset(ah, 0, K * 2); memset(al, 0, K * 2); continue; }
+                const float * x = (const float *) ((const char *) X->data + i * X->nb[1]);
+                for (int64_t k = 0; k < K; k += 32) {
+                    const __m512 lo = _mm512_loadu_ps(x + k), hi = _mm512_loadu_ps(x + k + 16);
+                    const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
+                    _mm512_storeu_si512((__m512i *) (ah + k), w);
+                    _mm512_storeu_si512((__m512i *) (al + k), (__m512i) _mm512_cvtne2ps_pbh(
+                        _mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w))));
+                }
+            } else {
+                const int64_t n = i - Mp, cb = n / 32, t = (n % 32) / 16, j = n % 16;
+                const float * wr = (const float *) ((const char *) W->data + n * W->nb[1]);
+                ggml_bf16_t * base = Bs + cb * strip;
+                for (int64_t kb = 0; kb < KB; ++kb) {
+                    const __m512 lo = _mm512_loadu_ps(wr + kb * 32), hi = _mm512_loadu_ps(wr + kb * 32 + 16);
+                    const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
+                    const __m512i wl = (__m512i) _mm512_cvtne2ps_pbh(_mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w)));
+                    _mm512_i32scatter_epi32((int32_t *) (base + (t * KB + kb) * 512) + j, col_idx, w, 4);
+                    _mm512_i32scatter_epi32((int32_t *) (base + ((2 + t) * KB + kb) * 512) + j, col_idx, wl, 4);
+                }
+            }
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    amx_tile_config_bf16();
+    alignas(64) float ctmp[32 * 32];
+    const int ldc = dst->nb[1] / sizeof(float);
+    int ib, ie;
+    balance211((int) (NBc * MB), params->nth, params->ith, ib, ie);
+    for (int it = ib; it < ie; ++it) {
+        const int64_t cb = it / MB, mb = it % MB, r = mb * 32;
+        const ggml_bf16_t * Bh = Bs + cb * strip, * Bl = Bh + 2 * KB * 512;
+        _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
+        for (int64_t kb = 0; kb < KB; ++kb) {
+            _tile_loadd(2, Ah + (size_t) r * K + kb * 32, K * 2);
+            _tile_loadd(3, Ah + (size_t) (r + 16) * K + kb * 32, K * 2);
+            _tile_loadd(0, Bh + kb * 512, 64);
+            _tile_loadd(1, Bh + (KB + kb) * 512, 64);
+            _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
+            _tile_loadd(0, Bl + kb * 512, 64);
+            _tile_loadd(1, Bl + (KB + kb) * 512, 64);
+            _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
+            _tile_loadd(2, Al + (size_t) r * K + kb * 32, K * 2);
+            _tile_loadd(3, Al + (size_t) (r + 16) * K + kb * 32, K * 2);
+            _tile_loadd(0, Bh + kb * 512, 64);
+            _tile_loadd(1, Bh + (KB + kb) * 512, 64);
+            _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
+        }
+        float * C = (float *) dst->data + (size_t) r * ldc + cb * 32;
+        if (r + 32 <= M) {
+            _tile_stored(4, C, ldc * 4); _tile_stored(5, C + 16 * ldc, ldc * 4);
+            _tile_stored(6, C + 16, ldc * 4); _tile_stored(7, C + 16 * ldc + 16, ldc * 4);
+        } else {
+            _tile_stored(4, ctmp, 128); _tile_stored(5, ctmp + 16 * 32, 128);
+            _tile_stored(6, ctmp + 16, 128); _tile_stored(7, ctmp + 16 * 32 + 16, 128);
+            for (int64_t rr = 0; rr < M - r; ++rr) memcpy(C + rr * ldc, ctmp + rr * 32, 32 * sizeof(float));
+        }
+    }
+    return 1;
+}
+
 #endif // if defined(__AMX_INT8__) && defined(__AVX512VNNI__)

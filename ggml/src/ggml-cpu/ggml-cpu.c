@@ -1364,6 +1364,10 @@ void ggml_compute_forward_mul_mat(
         }
     }
 
+    if (!params->use_ref && ggml_cpu_amx_mm_f32(params, dst)) {
+        return;
+    }
+
     // TODO: extract to "extra_op"
 #if GGML_USE_LLAMAFILE
     // broadcast factors
@@ -2956,6 +2960,7 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                        cur = MAX(cur, ggml_cpu_amx_mm_f32_wsize(node));
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {
