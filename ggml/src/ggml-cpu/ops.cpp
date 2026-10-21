@@ -11354,6 +11354,60 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             // state is stored transposed: s_out[j*S_v + i] = S[i][j]
             // so row j of s_out = column j of S (contiguous access)
 
+#if defined(__AVX512F__)
+            // two passes over each state row instead of four: with e = exp(g), S' = e*S + k*d^T gives
+            //   a = sum_i S[i][j] e_i k_i, d_j = beta (v_j - a), o_j = scale (sum_i S[i][j] e_i q_i + d_j (k.q))
+            // so both dots read the old row once, then one pass updates it. GGML_CPU_GDN_FUSED=0 (A/B: gdnfused)
+            static const int gdn_fused = getenv("GGML_CPU_GDN_FUSED") ? atoi(getenv("GGML_CPU_GDN_FUSED")) : 1;
+            if (ggml_cpu_ab_pick("gdnfused", gdn_fused) && S_v % 16 == 0 && S_v <= 256) {
+                alignas(64) float ev[256], kt[256], qt[256];
+                const float alpha = kda ? 1.0f : expf(g_d[0]);
+                __m512 vkq = _mm512_setzero_ps();
+                for (int64_t i = 0; i < S_v; i += 16) {
+                    const __m512 k16 = _mm512_loadu_ps(k_d + i), q16 = _mm512_loadu_ps(q_d + i);
+                    vkq = _mm512_fmadd_ps(k16, q16, vkq);
+                    if (kda) {
+                        for (int l = 0; l < 16; ++l) ev[i + l] = expf(g_d[i + l]);
+                        const __m512 e16 = _mm512_load_ps(ev + i);
+                        _mm512_store_ps(kt + i, _mm512_mul_ps(e16, k16));
+                        _mm512_store_ps(qt + i, _mm512_mul_ps(e16, q16));
+                    } else {
+                        _mm512_store_ps(kt + i, k16);
+                        _mm512_store_ps(qt + i, q16);
+                    }
+                }
+                const float kq = _mm512_reduce_add_ps(vkq);
+                const __m512 valpha = _mm512_set1_ps(alpha);
+                for (int64_t j = j0; j < j1; ++j) {
+                    float * row = s_out + j * S_v;
+                    __m512 va = _mm512_setzero_ps(), vb = _mm512_setzero_ps();
+                    for (int64_t i = 0; i < S_v; i += 16) {
+                        const __m512 r = _mm512_loadu_ps(row + i);
+                        va = _mm512_fmadd_ps(r, _mm512_load_ps(kt + i), va);
+                        vb = _mm512_fmadd_ps(r, _mm512_load_ps(qt + i), vb);
+                    }
+                    const float a = alpha * _mm512_reduce_add_ps(va), b = alpha * _mm512_reduce_add_ps(vb);
+                    const float d = (v_d[j] - a) * beta_val;
+                    attn_data[j] = (b + d * kq) * scale;
+                    const __m512 vd = _mm512_set1_ps(d);
+                    for (int64_t i = 0; i < S_v; i += 16) {
+                        const __m512 r = _mm512_loadu_ps(row + i);
+                        const __m512 rd = kda ? _mm512_mul_ps(r, _mm512_load_ps(ev + i)) : _mm512_mul_ps(r, valpha);
+                        _mm512_storeu_ps(row + i, _mm512_fmadd_ps(vd, _mm512_loadu_ps(k_d + i), rd));
+                    }
+                }
+                attn_data += S_v * H;
+                if (K > 1) {
+                    const int64_t target_slot = n_tokens - 1 - t;
+                    if (target_slot >= 0 && target_slot < K) {
+                        float * curr_state_o = state_out_base + target_slot * state_size_per_snap + (iv3 * H + iv1) * S_v * S_v;
+                        memcpy(curr_state_o + j0 * S_v, s_out + j0 * S_v, (j1 - j0) * S_v * sizeof(float));
+                    }
+                }
+                continue;
+            }
+#endif
+
             if (kda) {
                 // precompute exp(g) into delta scratch (reused below)
                 for (int64_t i = 0; i < S_v; ++i) {
