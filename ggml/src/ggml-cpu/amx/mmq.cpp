@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <type_traits>
 #include <vector>
+#include <unordered_map>
+#include <mutex>
 
 #if defined(__gnu_linux__)
 #include <sys/syscall.h>
@@ -4205,7 +4207,10 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
 // GGML_CPU_F32_AMX=0 disables (A/B: f32amx)
 static bool amx_mm_f32_ok(const struct ggml_tensor * dst) {
     const struct ggml_tensor * a = dst->src[0], * b = dst->src[1];
-    static const int env = getenv("GGML_CPU_F32_AMX") ? atoi(getenv("GGML_CPU_F32_AMX")) : 0;  // measured slower (router 2560x512x512: 384 -> 663 us)
+    // 3 (default): weights split once and cached, A in the work-buffer ring. 1 (convert both per call) measured
+    // slower (router 2560x512x512: 384 -> 663 us), 2 diagnostic
+    static const int env = getenv("GGML_CPU_F32_AMX") ? atoi(getenv("GGML_CPU_F32_AMX")) : 3;
+    if (env == 3 && !(a->buffer && ggml_backend_buffer_get_usage(a->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) return false;
     return env && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 && a->ne[0] % 32 == 0 && a->ne[1] % 32 == 0 &&
         b->ne[1] >= 32 && a->nb[0] == 4 && b->nb[0] == 4 && dst->nb[0] == 4;
@@ -4214,7 +4219,7 @@ static bool amx_mm_f32_ok(const struct ggml_tensor * dst) {
 extern "C" size_t ggml_cpu_amx_mm_f32_wsize(const struct ggml_tensor * dst) {
     if (!amx_mm_f32_ok(dst)) return 0;
     const int64_t K = dst->src[0]->ne[0], N = dst->src[0]->ne[1], Mp = GGML_PAD(dst->src[1]->ne[1], 32);
-    return (size_t) 2 * (Mp + N) * K * sizeof(ggml_bf16_t) + 64;
+    return std::max((size_t) 2 * (Mp + N) * K * sizeof(ggml_bf16_t) + 64, 3 * GGML_PAD((size_t) 2 * Mp * K * sizeof(ggml_bf16_t), 4096));
 }
 
 static inline __m512 amx_bf16_lo_f32(__m512i w) {  // first 16 bf16 of w -> f32
@@ -4239,6 +4244,97 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
     static const int priv = getenv("GGML_CPU_F32_AMX") ? atoi(getenv("GGML_CPU_F32_AMX")) == 2 : 0;
     const int64_t t0 = dbg ? ggml_time_us() : 0;
     int64_t t1 = 0, t2 = 0;
+    static const int cached = getenv("GGML_CPU_F32_AMX") ? atoi(getenv("GGML_CPU_F32_AMX")) == 3 : 1;
+    if (cached) {
+        // weights: bf16 hi / lo tiles made by all threads on the first call and kept per weight tensor
+        static std::mutex mtx;
+        static std::unordered_map<const void *, std::vector<ggml_bf16_t>> cache;
+        static std::atomic<ggml_bf16_t *> cur_b{nullptr};
+        static std::atomic<int> cur_new{0};
+        if (params->ith == 0) {
+            std::lock_guard<std::mutex> lk(mtx);
+            auto it = cache.find(W->data);
+            int fresh = 0;
+            if (it == cache.end()) {
+                it = cache.emplace(W->data, std::vector<ggml_bf16_t>((size_t) NBc * strip)).first;
+                fresh = 1;
+            }
+            cur_b.store(it->second.data(), std::memory_order_relaxed);
+            cur_new.store(fresh, std::memory_order_relaxed);
+        }
+        // A rows in the shared work-buffer ring
+        const size_t a_bytes = GGML_PAD((size_t) 2 * Mp * K * sizeof(ggml_bf16_t), 4096);
+        const size_t aoff = amx_ring_get(params, a_bytes);
+        ggml_bf16_t * ah0 = (ggml_bf16_t *) ((char *) params->wdata + aoff), * al0 = ah0 + (size_t) Mp * K;
+        ggml_barrier(params->threadpool);
+        amx_ring_commit(params, aoff, a_bytes);
+        ggml_bf16_t * B = cur_b.load(std::memory_order_relaxed);
+        int ib, ie;
+        if (cur_new.load(std::memory_order_relaxed)) {
+            balance211((int) (NBc * 2 * KB), params->nth, params->ith, ib, ie);
+            for (int i = ib; i < ie; ++i) {
+                const int64_t cb = i / (2 * KB), t = (i / KB) % 2, kb = i % KB;
+                ggml_bf16_t * base = B + cb * strip;
+                int32_t * th = (int32_t *) (base + (t * KB + kb) * 512), * tl = (int32_t *) (base + ((2 + t) * KB + kb) * 512);
+                for (int j = 0; j < 16; ++j) {
+                    const float * wr = (const float *) ((const char *) W->data + (cb * 32 + t * 16 + j) * W->nb[1]) + kb * 32;
+                    const __m512 lo = _mm512_loadu_ps(wr), hi = _mm512_loadu_ps(wr + 16);
+                    const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
+                    const __m512i wl = (__m512i) _mm512_cvtne2ps_pbh(_mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w)));
+                    _mm512_i32scatter_epi32(th + j, col_idx, w, 4);
+                    _mm512_i32scatter_epi32(tl + j, col_idx, wl, 4);
+                }
+            }
+        }
+        balance211((int) Mp, params->nth, params->ith, ib, ie);
+        for (int i = ib; i < ie; ++i) {
+            ggml_bf16_t * ah = ah0 + (size_t) i * K, * al = al0 + (size_t) i * K;
+            if (i >= M) { memset(ah, 0, K * 2); memset(al, 0, K * 2); continue; }
+            const float * x = (const float *) ((const char *) X->data + i * X->nb[1]);
+            for (int64_t k = 0; k < K; k += 32) {
+                const __m512 lo = _mm512_loadu_ps(x + k), hi = _mm512_loadu_ps(x + k + 16);
+                const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
+                _mm512_storeu_si512((__m512i *) (ah + k), w);
+                _mm512_storeu_si512((__m512i *) (al + k), (__m512i) _mm512_cvtne2ps_pbh(
+                    _mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w))));
+            }
+        }
+        ggml_barrier(params->threadpool);
+        amx_tile_config_bf16();
+        alignas(64) float ctmp[32 * 32];
+        const int ldc = dst->nb[1] / sizeof(float);
+        balance211((int) (NBc * MB), params->nth, params->ith, ib, ie);
+        for (int it = ib; it < ie; ++it) {
+            const int64_t cb = it / MB, mb = it % MB, r = mb * 32;
+            const ggml_bf16_t * Bh = B + cb * strip, * Bl = Bh + 2 * KB * 512;
+            _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
+            for (int64_t kb = 0; kb < KB; ++kb) {
+                _tile_loadd(2, ah0 + (size_t) r * K + kb * 32, K * 2);
+                _tile_loadd(3, ah0 + (size_t) (r + 16) * K + kb * 32, K * 2);
+                _tile_loadd(0, Bh + kb * 512, 64);
+                _tile_loadd(1, Bh + (KB + kb) * 512, 64);
+                _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
+                _tile_loadd(0, Bl + kb * 512, 64);
+                _tile_loadd(1, Bl + (KB + kb) * 512, 64);
+                _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
+                _tile_loadd(2, al0 + (size_t) r * K + kb * 32, K * 2);
+                _tile_loadd(3, al0 + (size_t) (r + 16) * K + kb * 32, K * 2);
+                _tile_loadd(0, Bh + kb * 512, 64);
+                _tile_loadd(1, Bh + (KB + kb) * 512, 64);
+                _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
+            }
+            float * C = (float *) dst->data + (size_t) r * ldc + cb * 32;
+            if (r + 32 <= M) {
+                _tile_stored(4, C, ldc * 4); _tile_stored(5, C + 16 * ldc, ldc * 4);
+                _tile_stored(6, C + 16, ldc * 4); _tile_stored(7, C + 16 * ldc + 16, ldc * 4);
+            } else {
+                _tile_stored(4, ctmp, 128); _tile_stored(5, ctmp + 16 * 32, 128);
+                _tile_stored(6, ctmp + 16, 128); _tile_stored(7, ctmp + 16 * 32 + 16, 128);
+                for (int64_t rr = 0; rr < M - r; ++rr) memcpy(C + rr * ldc, ctmp + rr * 32, 32 * sizeof(float));
+            }
+        }
+        return 1;
+    }
     if (priv) {
         // diagnostic: every thread converts the A rows and B strip of its own items into thread-local buffers
         // (no data written by other cores is read in the compute loop)
