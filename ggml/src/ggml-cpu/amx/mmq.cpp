@@ -4677,7 +4677,9 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
             const ggml_bf16_t * Bh = B + cb * strip, * Bl = Bh + 2 * KB * 512;
             _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
             // GGML_CPU_F32_AMX_PREC=1: one bf16 product (as SGLang's bf16 router) instead of 3 (hi/lo split)
-            static const int prec1 = getenv("GGML_CPU_F32_AMX_PREC") ? atoi(getenv("GGML_CPU_F32_AMX_PREC")) == 1 : 0;
+            // GGML_CPU_F32_AMX_PREC=2: A hi x B + A lo x B (no B lo: bf16-exact weights, e.g. a bf16 checkpoint, have none)
+            static const int prec  = getenv("GGML_CPU_F32_AMX_PREC") ? atoi(getenv("GGML_CPU_F32_AMX_PREC")) : 3;
+            static const int prec1 = prec == 1;
             for (int64_t kb = 0; kb < KB; ++kb) {
                 _tile_loadd(2, ah0 + (size_t) r * K + kb * 32, K * 2);
                 _tile_loadd(3, ah0 + (size_t) (r + 16) * K + kb * 32, K * 2);
@@ -4685,9 +4687,11 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
                 _tile_loadd(1, Bh + (KB + kb) * 512, 64);
                 _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
                 if (prec1) continue;
-                _tile_loadd(0, Bl + kb * 512, 64);
-                _tile_loadd(1, Bl + (KB + kb) * 512, 64);
-                _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
+                if (prec != 2) {
+                    _tile_loadd(0, Bl + kb * 512, 64);
+                    _tile_loadd(1, Bl + (KB + kb) * 512, 64);
+                    _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
+                }
                 _tile_loadd(2, al0 + (size_t) r * K + kb * 32, K * 2);
                 _tile_loadd(3, al0 + (size_t) (r + 16) * K + kb * 32, K * 2);
                 _tile_loadd(0, Bh + kb * 512, 64);
