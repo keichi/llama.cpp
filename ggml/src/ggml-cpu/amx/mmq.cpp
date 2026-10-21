@@ -2399,7 +2399,7 @@ inline int64_t ggml_batch_offset(const ggml_tensor * t, int64_t batch_idx, int64
 //   rows   [R]              flattened (token * n_used + slot) of each grouped row
 //   items  [E+1] int64      prefix sums of work items (row block x col block) per expert
 struct amx_mmid_layout {
-    size_t qa, c, counts, offs, rows, items, total;
+    size_t qa, c, counts, offs, rows, items, bn, total;
 };
 
 static amx_mmid_layout amx_mmid_get_layout(const struct ggml_tensor * dst, size_t row_size_A) {
@@ -2413,7 +2413,8 @@ static amx_mmid_layout amx_mmid_get_layout(const struct ggml_tensor * dst, size_
     L.offs   = GGML_PAD(L.counts + E * sizeof(int32_t),   64);
     L.rows   = GGML_PAD(L.offs   + (E + 1) * sizeof(int32_t), 64);
     L.items  = GGML_PAD(L.rows   + R * sizeof(int32_t),   64);
-    L.total  = L.items + (E + 1) * sizeof(int64_t);
+    L.bn     = L.items + (E + 1) * sizeof(int64_t);
+    L.total  = L.bn + sizeof(int32_t);
     return L;
 }
 
@@ -2713,10 +2714,12 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
         int32_t * offs   = (int32_t *) (wdata + L.offs);
         int32_t * rows   = (int32_t *) (wdata + L.rows);
         int64_t * items  = (int64_t *) (wdata + L.items);
+        int32_t * bn_v   = (int32_t *) (wdata + L.bn);
         GGML_ASSERT(params->wsize >= L.total);
 
-        // one row (M == 1): VNNI kernel over 64 columns; more rows: AMX tiles of 32 x 32
-        auto block_n = [&](int m) { return (m == 1 || (m <= 4 && TYPE == GGML_TYPE_Q8_0)) && N % 64 == 0 ? 64 : 32; };
+        // one row (M == 1, or 2..4 rows of Q8_0): VNNI kernel over bn_v columns; more rows: AMX tiles of 32 x 32
+        auto vnni_rows = [&](int m) { return m == 1 || (m <= 4 && TYPE == GGML_TYPE_Q8_0); };
+        auto block_n = [&](int m) { return vnni_rows(m) && N % *bn_v == 0 ? *bn_v : 32; };
         constexpr int BLOCK_M = TILE_M * 2;
 
         if (params->ith == 0) {
@@ -2726,6 +2729,25 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
                 for (int s = 0; s < n_used; ++s) {
                     GGML_ASSERT(id[s] >= 0 && id[s] < E);
                     counts[id[s]]++;
+                }
+            }
+            // VNNI column block: 64, 32 or 16, whichever minimizes the columns of the busiest thread
+            // (e.g. 10 experts x 640 cols on 32 threads: 64 -> 100 items, 4 x 64 = 256; 32 -> 200 items, 7 x 32 = 224)
+            // GGML_AMX_MMID_BN forces one (0 = auto)
+            static const int bn_env = getenv("GGML_AMX_MMID_BN") ? atoi(getenv("GGML_AMX_MMID_BN")) : 0;
+            int n_vnni = 0;
+            for (int e = 0; e < E; ++e) {
+                n_vnni += counts[e] > 0 && vnni_rows(counts[e]);
+            }
+            *bn_v = 64;
+            if (bn_env > 0) {
+                *bn_v = bn_env;
+            } else if (n_vnni > 0) {
+                int64_t best = INT64_MAX;
+                for (int bn : { 64, 32, 16 }) {
+                    if (N % bn) continue;
+                    const int64_t cost = div_up((int64_t) n_vnni * (N / bn), (int64_t) params->nth) * bn;
+                    if (cost < best) { best = cost; *bn_v = bn; }
                 }
             }
             offs[0]  = 0;
@@ -2780,14 +2802,18 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
                 const char * B = (const char *) src0->data + e * packed_size + PACKED_INDEX(nb * (BN / TILE_N), 0, KB, TILE_SIZE);
                 float      * C = c + (size_t) r0 * N + nb * BN;
                 if (M == 1) {
-                    if (BN == 64) {
-                        tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 64, blck_size>::apply(KB, A, B, C, N);
-                    } else {
-                        tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 32, blck_size>::apply(KB, A, B, C, N);
+                    switch (BN) {
+                        case 64: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 64, blck_size>::apply(KB, A, B, C, N); break;
+                        case 32: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 32, blck_size>::apply(KB, A, B, C, N); break;
+                        default: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 16, blck_size>::apply(KB, A, B, C, N); break;
                     }
-                } else if (BN == 64) {
+                } else if (vnni_rows(M) && N % BN == 0 && BN == *bn_v) {
                     if constexpr (std::is_same<type, block_q8_0>::value) {
-                        tinygemm_kernel_vnni_q8_0_m<4>(M, KB, 0, KB, A, B, C, N);
+                        switch (BN) {
+                            case 64: tinygemm_kernel_vnni_q8_0_m<4>(M, KB, 0, KB, A, B, C, N); break;
+                            case 32: tinygemm_kernel_vnni_q8_0_m<2>(M, KB, 0, KB, A, B, C, N); break;
+                            default: tinygemm_kernel_vnni_q8_0_m<1>(M, KB, 0, KB, A, B, C, N); break;
+                        }
                     }
                 } else {
                     tinygemm_kernel_amx<vec_dot_type, type, float, blck_size>(std::min(BLOCK_M, offs[e + 1] - r0), BN, KB, A, B, C, N);
