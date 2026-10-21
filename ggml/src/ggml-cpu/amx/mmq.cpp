@@ -2907,7 +2907,8 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
     static const int bf16_min_m = getenv("GGML_AMX_BF16_MIN_M") ? atoi(getenv("GGML_AMX_BF16_MIN_M")) : 32;
     // only when every thread gets whole 32-col strips: with fewer strips than threads the strip would be
     // dequantized once per row chunk, and the int8 path is faster (ssm_out 6144 -> 2560: 0.74 vs 1.04 ms)
-    static const int bf16_all = getenv("GGML_AMX_BF16_ALL") ? atoi(getenv("GGML_AMX_BF16_ALL")) : 0;
+    // default on: int8 for the narrow ones was not faster end to end (566 vs 571 t/s) and raised KLD 0.030 -> 0.036
+    static const int bf16_all = getenv("GGML_AMX_BF16_ALL") ? atoi(getenv("GGML_AMX_BF16_ALL")) : 1;
     if (dst->src[0]->type == GGML_TYPE_Q8_0 && dst->ne[1] >= bf16_min_m && dst->ne[2] == 1 && dst->ne[3] == 1 &&
         dst->src[1]->type == GGML_TYPE_F32 && dst->ne[0] % 32 == 0 &&
         (bf16_all || dst->ne[0] / 32 >= params->nth || (getenv("GGML_AMX_BF16_2D") && atoi(getenv("GGML_AMX_BF16_2D")) != 0)) &&
@@ -3874,14 +3875,20 @@ static int amx_fa_env() {
     return e;
 }
 
+// precision of S = Q K^T: 0 = bf16 Q and K, 1 = Q as bf16 hi + lo (2 products), 2 = Q and K both split (3 products)
+static int amx_fa_split() {
+    static const int e = getenv("GGML_CPU_FA_AMX_SPLIT") ? atoi(getenv("GGML_CPU_FA_AMX_SPLIT")) : 0;
+    return e;
+}
+
 static size_t amx_fa_scratch(int64_t DK, int64_t DV) {
-    return GGML_PAD((size_t) 32 * DK * 2 + 32 * 32 * 4 + 32 * 32 * 2 + (size_t) 32 * DV * 4, 64);
+    return GGML_PAD((size_t) 2 * 32 * DK * 2 + 32 * 32 * 4 + 32 * 32 * 2 + (size_t) 32 * DV * 4, 64);
 }
 
 extern "C" size_t ggml_cpu_amx_fa_wsize(const struct ggml_tensor * dst, int nth) {
     if (!amx_fa_env() || !amx_fa_shape_ok(dst)) return 0;
     const int64_t DK = dst->src[1]->ne[0], DV = dst->src[2]->ne[0], NB = (dst->src[1]->ne[1] + 31) / 32;
-    return (size_t) dst->src[1]->ne[2] * NB * (DK + DV) * 64 + (size_t) nth * amx_fa_scratch(DK, DV) + 64;
+    return (size_t) dst->src[1]->ne[2] * NB * (2 * DK + DV) * 64 + (size_t) nth * amx_fa_scratch(DK, DV) + 64;
 }
 
 extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
@@ -3893,7 +3900,8 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
     float scale;
     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
 
-    const size_t kblk = (size_t) DK * 32, vblk = (size_t) DV * 32;  // bf16 elements per block
+    const int split = amx_fa_split();
+    const size_t kblk = (size_t) DK * 32 * (split >= 2 ? 2 : 1), vblk = (size_t) DV * 32;  // bf16 elements per block (K hi [+ lo])
     ggml_bf16_t * KV = (ggml_bf16_t *) GGML_PAD((uintptr_t) params->wdata, 64);
     char * scratch = (char *) (KV + (size_t) HK * NB * (kblk + vblk));
     auto kpk = [&](int64_t h, int64_t b) { return KV + ((size_t) h * NB + b) * (kblk + vblk); };
@@ -3914,14 +3922,22 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
                 const int64_t key = b * 32 + j;
                 const ggml_fp16_t * kr = key < NK ? (const ggml_fp16_t *) ((const char *) k->data + key * k->nb[1] + h * k->nb[2]) : nullptr;
                 for (int64_t sk = 0; sk < KS; ++sk) {
-                    __m512i w = _mm512_setzero_si512();
+                    __m512i w = _mm512_setzero_si512(), wl = _mm512_setzero_si512();
                     if (kr) {
                         const __m512 lo = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (kr + sk * 32)));
                         const __m512 hi = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (kr + sk * 32 + 16)));
-                        w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
+                        const __m512bh b = _mm512_cvtne2ps_pbh(hi, lo);
+                        w = (__m512i) b;
+                        if (split >= 2) {
+                            // residual: x - bf16(x), bf16 -> f32 is a 16-bit shift
+                            const __m512 blo = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(w)), 16));
+                            const __m512 bhi = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(w, 1)), 16));
+                            wl = (__m512i) _mm512_cvtne2ps_pbh(_mm512_sub_ps(hi, bhi), _mm512_sub_ps(lo, blo));
+                        }
                     }
                     int32_t * tile = (int32_t *) (Kp + ((size_t) sk * 2 + j / 16) * 512);
                     _mm512_i32scatter_epi32(tile + (j % 16), col_idx, w, 4);
+                    if (split >= 2) _mm512_i32scatter_epi32(tile + (size_t) DK * 16 + (j % 16), col_idx, wl, 4);
                 }
             }
             // V: key pair r, d tile u -> row r = interleave(V[2r][16u..], V[2r+1][16u..])
@@ -3942,7 +3958,8 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
 
     amx_tile_config_bf16();
     ggml_bf16_t * Qb = (ggml_bf16_t *) (scratch + (size_t) params->ith * amx_fa_scratch(DK, DV));
-    float * S = (float *) (Qb + 32 * DK);
+    ggml_bf16_t * Ql = Qb + 32 * DK;  // residual of Q (split >= 1)
+    float * S = (float *) (Ql + 32 * DK);
     ggml_bf16_t * P = (ggml_bf16_t *) (S + 32 * 32);
     float * O = (float *) (P + 32 * 32);
     float m[32], l[32];
@@ -3952,12 +3969,19 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
         const int64_t q0 = qt * 32, nq = std::min<int64_t>(32, N - q0);
         for (int r = 0; r < 32; ++r) {
             ggml_bf16_t * qb = Qb + (size_t) r * DK;
-            if (r >= nq) { memset(qb, 0, DK * 2); continue; }
+            ggml_bf16_t * ql = Ql + (size_t) r * DK;
+            if (r >= nq) { memset(qb, 0, DK * 2); memset(ql, 0, DK * 2); continue; }
             const float * qr = (const float *) ((const char *) q->data + (q0 + r) * q->nb[1] + hq * q->nb[2]);
             const __m512 sc = _mm512_set1_ps(scale);
             for (int64_t d = 0; d < DK; d += 32) {
-                _mm512_storeu_si512((__m512i *) (qb + d), (__m512i) _mm512_cvtne2ps_pbh(
-                    _mm512_mul_ps(_mm512_loadu_ps(qr + d + 16), sc), _mm512_mul_ps(_mm512_loadu_ps(qr + d), sc)));
+                const __m512 lo = _mm512_mul_ps(_mm512_loadu_ps(qr + d), sc), hi = _mm512_mul_ps(_mm512_loadu_ps(qr + d + 16), sc);
+                const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
+                _mm512_storeu_si512((__m512i *) (qb + d), w);
+                if (split >= 1) {
+                    const __m512 blo = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(w)), 16));
+                    const __m512 bhi = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(w, 1)), 16));
+                    _mm512_storeu_si512((__m512i *) (ql + d), (__m512i) _mm512_cvtne2ps_pbh(_mm512_sub_ps(hi, bhi), _mm512_sub_ps(lo, blo)));
+                }
             }
         }
         memset(O, 0, (size_t) 32 * DV * 4);
@@ -3989,6 +4013,24 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
                 _tile_dpbf16ps(5, 3, 0);
                 _tile_dpbf16ps(6, 2, 1);
                 _tile_dpbf16ps(7, 3, 1);
+                if (split >= 2) {  // Q hi x K lo
+                    _tile_loadd(0, Kp + (size_t) DK * 32 + (sk * 2 + 0) * 512, 64);
+                    _tile_loadd(1, Kp + (size_t) DK * 32 + (sk * 2 + 1) * 512, 64);
+                    _tile_dpbf16ps(4, 2, 0);
+                    _tile_dpbf16ps(5, 3, 0);
+                    _tile_dpbf16ps(6, 2, 1);
+                    _tile_dpbf16ps(7, 3, 1);
+                    _tile_loadd(0, Kp + (sk * 2 + 0) * 512, 64);
+                    _tile_loadd(1, Kp + (sk * 2 + 1) * 512, 64);
+                }
+                if (split >= 1) {  // Q lo x K hi
+                    _tile_loadd(2, Ql + sk * 32, DK * 2);
+                    _tile_loadd(3, Ql + 16 * DK + sk * 32, DK * 2);
+                    _tile_dpbf16ps(4, 2, 0);
+                    _tile_dpbf16ps(5, 3, 0);
+                    _tile_dpbf16ps(6, 2, 1);
+                    _tile_dpbf16ps(7, 3, 1);
+                }
             }
             _tile_stored(4, S, 128);
             _tile_stored(5, S + 16 * 32, 128);
