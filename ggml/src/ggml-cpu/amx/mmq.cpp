@@ -2612,7 +2612,8 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     // few strips (qwen4exp hc down: K 10240 -> 320 cols = 10 strips): split K so that each slice of a strip is
     // dequantized once, instead of row chunks that dequantize the whole strip again each; partial sums are reduced
     // after a barrier. GGML_AMX_BF16_SPLITK=0 disables
-    static const int splitk_env = getenv("GGML_AMX_BF16_SPLITK") ? atoi(getenv("GGML_AMX_BF16_SPLITK")) : 1;
+    // measured slower (hc_ffn_down 188 -> 254 ms per 4 batches): off by default
+    static const int splitk_env = getenv("GGML_AMX_BF16_SPLITK") ? atoi(getenv("GGML_AMX_BF16_SPLITK")) : 0;
     if (splitk_env && NBc < 64 && 2 * NBc < params->nth) {
         const int KS = std::max(1, std::min(std::min(KB / 4, 256 / NBc), params->nth / NBc));
         float * P = (float *) ((char *) params->wdata + GGML_PAD((size_t) Mp * K * sizeof(ggml_bf16_t), 64));
@@ -2674,9 +2675,59 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     if (ib >= ie) return;
 
     amx_tile_config_bf16();
+    alignas(64) float ctmp[32 * 32];
+
+    // whole strips per thread (MC == 1): dequantize all of this thread's strips first, then run row blocks in the
+    // outer loop, so each 32-row block of A is read once from L3 and reused by every strip from L2 (strip-outer
+    // order re-read all of A - 2.6 MB for attn_qkv - per strip). GGML_AMX_BF16_RB=0 disables (A/B: bf16rb)
+    static const int rb_env = getenv("GGML_AMX_BF16_RB") ? atoi(getenv("GGML_AMX_BF16_RB")) : 1;
+    const int ns = ie - ib;
+    if (MC == 1 && ns <= 8 && (size_t) ns * 2 * KB * 1024 <= (1u << 20) + (1u << 19) && ggml_cpu_ab_pick("bf16rb", rb_env) && !dbg) {
+        thread_local std::vector<ggml_bf16_t> Bm;
+        if (Bm.size() < (size_t) ns * 2 * KB * 512) Bm.resize((size_t) ns * 2 * KB * 512);
+        for (int si = 0; si < ns; ++si) {
+            for (int t = 0; t < 2; ++t) {
+                for (int kb = 0; kb < KB; ++kb) {
+                    amx_dequant_q8_0_tile_bf16(Bm.data() + (((size_t) si * 2 + t) * KB + kb) * 512,
+                        (const char *) src0->data + PACKED_INDEX((ib + si) * 2 + t, kb, KB, TILE_SIZE));
+                }
+            }
+        }
+        for (int mb = 0; mb < MB; ++mb) {
+            const int r = mb * 32;
+            for (int si = 0; si < ns; ++si) {
+                const ggml_bf16_t * B = Bm.data() + (size_t) si * 2 * KB * 512;
+                _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
+                for (int kb = 0; kb < KB; ++kb) {
+                    _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
+                    _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
+                    _tile_loadd(0, B + (size_t) kb * 512, 64);
+                    _tile_loadd(1, B + ((size_t) KB + kb) * 512, 64);
+                    _tile_dpbf16ps(4, 2, 0);
+                    _tile_dpbf16ps(5, 3, 0);
+                    _tile_dpbf16ps(6, 2, 1);
+                    _tile_dpbf16ps(7, 3, 1);
+                }
+                float * C = (float *) dst->data + (size_t) r * ldc + (ib + si) * 32;
+                if (r + 32 <= M) {
+                    _tile_stored(4, C, ldc * sizeof(float));
+                    _tile_stored(5, C + 16 * ldc, ldc * sizeof(float));
+                    _tile_stored(6, C + 16, ldc * sizeof(float));
+                    _tile_stored(7, C + 16 * ldc + 16, ldc * sizeof(float));
+                } else {
+                    _tile_stored(4, ctmp, 32 * sizeof(float));
+                    _tile_stored(5, ctmp + 16 * 32, 32 * sizeof(float));
+                    _tile_stored(6, ctmp + 16, 32 * sizeof(float));
+                    _tile_stored(7, ctmp + 16 * 32 + 16, 32 * sizeof(float));
+                    for (int rr = 0; rr < M - r; ++rr) memcpy(C + (size_t) rr * ldc, ctmp + rr * 32, 32 * sizeof(float));
+                }
+            }
+        }
+        return;
+    }
+
     thread_local std::vector<ggml_bf16_t> Bt;  // [2 tiles][KB][512 bf16]
     if (Bt.size() < (size_t) 2 * KB * 512) Bt.resize((size_t) 2 * KB * 512);
-    alignas(64) float ctmp[32 * 32];
     int strip = -1;
     for (int i = ib; i < ie; ++i) {
         const int cb = i / MC, mc = i % MC;
