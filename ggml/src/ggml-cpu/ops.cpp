@@ -11695,29 +11695,58 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
         for (int64_t c = 0; c < nch; ++c) {
             const int64_t t0 = c * C;
             const float * L = wbase + ((sq * H + h) * nch + c) * per_chunk, * Mq = L + C * C, * gam = Mq + C * C, * Kt = gam + C;
-            for (int64_t r = 0; r < C; ++r) {
-                const float * kr = krow(sq, h, t0 + r), * qr = qrow(sq, h, t0 + r);
-                __m512 wk = _mm512_setzero_ps(), wq = _mm512_setzero_ps();
+            // S0^T k_r and S0^T q_r for 4 rows at a time (8 independent FMA chains)
+            for (int64_t r = 0; r < C; r += 4) {
+                const float * kr[4], * qr[4];
+                for (int u = 0; u < 4; ++u) { kr[u] = krow(sq, h, t0 + r + u); qr[u] = qrow(sq, h, t0 + r + u); }
+                __m512 wk[4], wq[4];
+                for (int u = 0; u < 4; ++u) { wk[u] = _mm512_setzero_ps(); wq[u] = _mm512_setzero_ps(); }
                 for (int64_t i = 0; i < D; ++i) {
                     const __m512 srow = _mm512_loadu_ps(Sb + i * 16);
-                    wk = _mm512_fmadd_ps(_mm512_set1_ps(kr[i]), srow, wk);
-                    wq = _mm512_fmadd_ps(_mm512_set1_ps(qr[i]), srow, wq);
+                    for (int u = 0; u < 4; ++u) {
+                        wk[u] = _mm512_fmadd_ps(_mm512_set1_ps(kr[u][i]), srow, wk[u]);
+                        wq[u] = _mm512_fmadd_ps(_mm512_set1_ps(qr[u][i]), srow, wq[u]);
+                    }
                 }
-                _mm512_storeu_ps(Qs + r * 16, wq);
-                const __m512 g = _mm512_set1_ps(gam[r]);
-                __m512 d = _mm512_mul_ps(_mm512_set1_ps(bval(sq, h, t0 + r)),
-                    _mm512_sub_ps(_mm512_loadu_ps(vrow(sq, h, t0 + r) + j0), _mm512_mul_ps(g, wk)));
-                for (int64_t s2 = 0; s2 < r; ++s2) d = _mm512_fnmadd_ps(_mm512_set1_ps(L[r * C + s2]), _mm512_loadu_ps(Dm + s2 * 16), d);
-                _mm512_storeu_ps(Dm + r * 16, d);
-                __m512 o = _mm512_mul_ps(g, wq);
-                for (int64_t s2 = 0; s2 <= r; ++s2) o = _mm512_fmadd_ps(_mm512_set1_ps(Mq[r * C + s2]), _mm512_loadu_ps(Dm + s2 * 16), o);
-                _mm512_storeu_ps(attn + ((sq * T + t0 + r) * H + h) * D + j0, _mm512_mul_ps(_mm512_set1_ps(scale), o));
+                for (int u = 0; u < 4; ++u) {
+                    _mm512_storeu_ps(Wq + (r + u) * 16, wk[u]);
+                    _mm512_storeu_ps(Qs + (r + u) * 16, wq[u]);
+                }
             }
+            // forward substitution (two accumulators per row), then the outputs
+            for (int64_t r = 0; r < C; ++r) {
+                const __m512 g = _mm512_set1_ps(gam[r]);
+                __m512 d0 = _mm512_mul_ps(_mm512_set1_ps(bval(sq, h, t0 + r)),
+                    _mm512_sub_ps(_mm512_loadu_ps(vrow(sq, h, t0 + r) + j0), _mm512_mul_ps(g, _mm512_loadu_ps(Wq + r * 16))));
+                __m512 d1 = _mm512_setzero_ps();
+                int64_t s2 = 0;
+                for (; s2 + 2 <= r; s2 += 2) {
+                    d0 = _mm512_fnmadd_ps(_mm512_set1_ps(L[r * C + s2]), _mm512_loadu_ps(Dm + s2 * 16), d0);
+                    d1 = _mm512_fnmadd_ps(_mm512_set1_ps(L[r * C + s2 + 1]), _mm512_loadu_ps(Dm + (s2 + 1) * 16), d1);
+                }
+                for (; s2 < r; ++s2) d0 = _mm512_fnmadd_ps(_mm512_set1_ps(L[r * C + s2]), _mm512_loadu_ps(Dm + s2 * 16), d0);
+                _mm512_storeu_ps(Dm + r * 16, _mm512_add_ps(d0, d1));
+            }
+            for (int64_t r = 0; r < C; r += 4) {
+                __m512 o[4];
+                for (int u = 0; u < 4; ++u) o[u] = _mm512_mul_ps(_mm512_set1_ps(gam[r + u]), _mm512_loadu_ps(Qs + (r + u) * 16));
+                for (int64_t s2 = 0; s2 <= r + 3; ++s2) {
+                    const __m512 dv = _mm512_loadu_ps(Dm + s2 * 16);
+                    for (int u = 0; u < 4; ++u) o[u] = _mm512_fmadd_ps(_mm512_set1_ps(Mq[(r + u) * C + s2]), dv, o[u]);  // M is 0 above the diagonal
+                }
+                for (int u = 0; u < 4; ++u) _mm512_storeu_ps(attn + ((sq * T + t0 + r + u) * H + h) * D + j0, _mm512_mul_ps(_mm512_set1_ps(scale), o[u]));
+            }
+            // state update, 4 rows of the state block at a time
             const __m512 gc = _mm512_set1_ps(gam[C - 1]);
-            for (int64_t i = 0; i < D; ++i) {
-                __m512 srow = _mm512_mul_ps(gc, _mm512_loadu_ps(Sb + i * 16));
-                for (int64_t s2 = 0; s2 < C; ++s2) srow = _mm512_fmadd_ps(_mm512_set1_ps(Kt[s2 * D + i]), _mm512_loadu_ps(Dm + s2 * 16), srow);
-                _mm512_storeu_ps(Sb + i * 16, srow);
+            for (int64_t i = 0; i < D; i += 4) {
+                __m512 sr[4];
+                for (int u = 0; u < 4; ++u) sr[u] = _mm512_mul_ps(gc, _mm512_loadu_ps(Sb + (i + u) * 16));
+                for (int64_t s3 = 0; s3 < C; ++s3) {
+                    const __m512 dv = _mm512_loadu_ps(Dm + s3 * 16);
+                    const float * kt = Kt + s3 * D + i;
+                    for (int u = 0; u < 4; ++u) sr[u] = _mm512_fmadd_ps(_mm512_set1_ps(kt[u]), dv, sr[u]);
+                }
+                for (int u = 0; u < 4; ++u) _mm512_storeu_ps(Sb + (i + u) * 16, sr[u]);
             }
         }
         // remaining tokens one by one, with state snapshots for the last K (slot s = state after token T-1-s)
