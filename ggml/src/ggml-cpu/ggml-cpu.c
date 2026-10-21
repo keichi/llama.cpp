@@ -3192,7 +3192,7 @@ static bool ggml_cpu_node_skip(const struct ggml_tensor * n) {
     return ggml_op_is_empty(n->op) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
 }
 
-// barrier elision (GGML_CPU_ELIDE=1 enables; off by default: slower on qwen4exp decode, 17.9 vs 18.4 t/s at 32t): after a light node (no work buffer, no shared chunk counter),
+// barrier elision (GGML_CPU_ELIDE=1 enables; off by default: per-node checks measured slower on qwen4exp decode, 17.9 vs 18.4 t/s at 32t): after a light node (no work buffer, no shared chunk counter),
 // the next node may start without a barrier if it neither reads nor overwrites the light node's memory
 static int ggml_cpu_elide = -1;
 static bool ggml_cpu_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
@@ -3229,6 +3229,30 @@ static bool ggml_cpu_can_elide(const struct ggml_cgraph * g, int i) {
         if (a->src[k] && ggml_cpu_overlap(a->src[k], b)) return false;
     }
     return true;
+}
+
+// elision decisions, computed once per graph (decode graphs repeat; the key covers nodes, their buffers and ops)
+// NOTE: process-wide; fine while a single graph computes at a time
+static uint8_t * ggml_cpu_elide_map = NULL;
+static int       ggml_cpu_elide_cap = 0;
+static uint64_t  ggml_cpu_elide_key = 0;
+static void ggml_cpu_elide_prepare(const struct ggml_cgraph * g) {
+    uint64_t key = 1469598103934665603ull ^ (uint64_t) g->n_nodes;
+    for (int i = 0; i < g->n_nodes; i++) {
+        const struct ggml_tensor * n = g->nodes[i];
+        key = (key ^ (uint64_t) (uintptr_t) n) * 1099511628211ull;
+        key = (key ^ (uint64_t) (uintptr_t) n->data) * 1099511628211ull;
+        key = (key ^ (uint64_t) n->op) * 1099511628211ull;
+    }
+    if (key == ggml_cpu_elide_key && g->n_nodes <= ggml_cpu_elide_cap) return;
+    if (g->n_nodes > ggml_cpu_elide_cap) {
+        ggml_cpu_elide_cap = g->n_nodes;
+        ggml_cpu_elide_map = realloc(ggml_cpu_elide_map, ggml_cpu_elide_cap);
+    }
+    for (int i = 0; i < g->n_nodes; i++) {
+        ggml_cpu_elide_map[i] = !ggml_cpu_node_skip(g->nodes[i]) && ggml_cpu_can_elide(g, i);
+    }
+    ggml_cpu_elide_key = key;
 }
 
 static thread_ret_t ggml_graph_compute_thread(void * data) {
@@ -3322,7 +3346,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (node_n + 1 < cgraph->n_nodes) {
             // at most one elided barrier in a row: the node after next is checked against nothing
-            if (ggml_cpu_elide && n_fused == 0 && !elided && params.nth > 1 && ggml_cpu_can_elide(cgraph, node_n)) {
+            if (ggml_cpu_elide && n_fused == 0 && !elided && params.nth > 1 && ggml_cpu_elide_map[node_n]) {
                 elided = 1;
             } else {
                 elided = 0;
@@ -3594,6 +3618,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     ggml_cpu_dump_graph(cgraph);
     if (ggml_cpu_solo_bytes < 0) { const char * e = getenv("GGML_CPU_SOLO_BYTES"); ggml_cpu_solo_bytes = e ? atol(e) : 65536; }
     if (ggml_cpu_elide < 0) { const char * e = getenv("GGML_CPU_ELIDE"); ggml_cpu_elide = e ? atoi(e) : 0; }
+    if (ggml_cpu_elide) ggml_cpu_elide_prepare(cgraph);
     if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") != NULL; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); } }
     ggml_cpu_init();
 
