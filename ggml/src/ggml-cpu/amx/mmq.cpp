@@ -2669,7 +2669,7 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
         return;
     }
 
-    const int MC = std::max(1, std::min(MB, (2 * params->nth + NBc - 1) / NBc));  // row chunks per strip
+    const int MC = NBc >= params->nth ? 1 : std::max(1, std::min(MB, (2 * params->nth + NBc - 1) / NBc));  // row chunks per strip
     int ib, ie;
     balance211(NBc * MC, params->nth, params->ith, ib, ie);
     if (ib >= ie) return;
@@ -2806,8 +2806,12 @@ static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor 
 void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_tensor * dst) {
     static const int bf16_env   = getenv("GGML_AMX_BF16") ? atoi(getenv("GGML_AMX_BF16")) : 0;
     static const int bf16_min_m = getenv("GGML_AMX_BF16_MIN_M") ? atoi(getenv("GGML_AMX_BF16_MIN_M")) : 32;
+    // only when every thread gets whole 32-col strips: with fewer strips than threads the strip would be
+    // dequantized once per row chunk, and the int8 path is faster (ssm_out 6144 -> 2560: 0.74 vs 1.04 ms)
+    static const int bf16_all = getenv("GGML_AMX_BF16_ALL") ? atoi(getenv("GGML_AMX_BF16_ALL")) : 0;
     if (dst->src[0]->type == GGML_TYPE_Q8_0 && dst->ne[1] >= bf16_min_m && dst->ne[2] == 1 && dst->ne[3] == 1 &&
-        dst->src[1]->type == GGML_TYPE_F32 && dst->ne[0] % 32 == 0 && ggml_cpu_ab_pick("bf16", bf16_env)) {
+        dst->src[1]->type == GGML_TYPE_F32 && dst->ne[0] % 32 == 0 && (bf16_all || dst->ne[0] / 32 >= params->nth) &&
+        ggml_cpu_ab_pick("bf16", bf16_env)) {
         amx_mm_bf16(params, dst);
         return;
     }
