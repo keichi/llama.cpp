@@ -2630,6 +2630,13 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
             }
             strip = cb;
         }
+        if (cb == 0 && mc == 0 && getenv("GGML_AMX_BF16_DUMP")) {
+            // debug: first dequantized B tile (k pairs x 16 cols x 2) and A[0][0..31], as fp32
+            FILE * f = fopen(getenv("GGML_AMX_BF16_DUMP"), "wb");
+            for (int e = 0; e < 512; ++e) { float v = GGML_BF16_TO_FP32(Bt[e]); fwrite(&v, 4, 1, f); }
+            for (int e = 0; e < 32; ++e) { float v = GGML_BF16_TO_FP32(A[e]); fwrite(&v, 4, 1, f); }
+            fclose(f);
+        }
         const int mb0 = (int) ((int64_t) mc * MB / MC), mb1 = (int) ((int64_t) (mc + 1) * MB / MC);
         for (int mb = mb0; mb < mb1; ++mb) {
             const int r = mb * 32;
