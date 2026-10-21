@@ -1365,7 +1365,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     ggml_tensor * state = ggml_reshape_3d(ctx0, rows, state_cols, channels, n_seqs);
     cb(state, "conv_state_at", il);
 
-    ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
+    ggml_tensor * x_t = ggml_transpose(ctx0, x);
+    ggml_tensor * conv_input = ggml_concat(ctx0, state, x_t, 0);
 
     // [TAG_RECURRENT_ROLLBACK_SPLITS] keep the last state_cols columns once per rollback slot,
     // slot s ending s tokens earlier so a rollback of s tokens reads a history that never saw them
@@ -1377,7 +1378,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     for (int64_t slot = 0; slot < n_slots; ++slot) {
         const int64_t s_idx = std::max<int64_t>(0, conv_input->ne[0] - state_cols - slot);
 
-        ggml_tensor * tail = ggml_view_3d(ctx0, conv_input,
+        // a tail inside the new tokens is taken from x itself, so that the concat feeds only the convolution
+        // (the CPU backend then computes the convolution from state and x directly, without the transposed copy)
+        ggml_tensor * tail = s_idx >= state_cols
+            ? ggml_view_3d(ctx0, x_t, state_cols, channels, n_seqs, x_t->nb[1], x_t->nb[2], (s_idx - state_cols) * x_t->nb[0])
+            : ggml_view_3d(ctx0, conv_input,
                 state_cols, channels, n_seqs,
                 conv_input->nb[1], conv_input->nb[2],
                 ggml_row_size(conv_input->type, s_idx));

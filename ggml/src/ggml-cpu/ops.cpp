@@ -10135,6 +10135,57 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int ir1 = MIN(ir0 + dr, nr);
     const int ir  = ir1 - ir0;
 
+    if (!(src0->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_cpu_conv_direct_ok(dst)) {
+        // the concat [state | transpose(x)] was skipped: window element i of token t is state column t + i while
+        // t + i < nc - 1, else x token t + i - (nc - 1). Channels in blocks of 16 per thread, all tokens
+        const ggml_tensor * st = src0->src[0], * xt = src0->src[1];
+        const int ns = nc - 1;
+        const int64_t nb_tok = xt->nb[0];  // bytes between tokens of x (xt is [n_t, d_inner] transposed)
+        const int nblk = (nr + 15) / 16;
+        const int b0 = (int) ((int64_t) nblk * ith / nth), b1 = (int) ((int64_t) nblk * (ith + 1) / nth);
+        for (int b = b0; b < b1; ++b) {
+            const int c0 = b * 16, c1 = MIN(c0 + 16, nr);
+#if defined(__AVX512F__)
+            if (c1 - c0 == 16) {
+                __m512 wv[8];
+                const __m512i widx = _mm512_mullo_epi32(_mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
+                                                        _mm512_set1_epi32((int) (src1->nb[1] / sizeof(float))));
+                for (int i0 = 0; i0 < nc && i0 < 8; ++i0) {
+                    wv[i0] = _mm512_i32gather_ps(widx, (const float *) ((const char *) src1->data + c0*src1->nb[1]) + i0, 4);
+                }
+                const __m512i sidx = _mm512_mullo_epi32(_mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
+                                                        _mm512_set1_epi32((int) (st->nb[1] / sizeof(float))));
+                for (int t = 0; t < n_t; ++t) {
+                    __m512 acc = _mm512_setzero_ps();
+                    for (int i0 = 0; i0 < nc; ++i0) {
+                        const int j = t + i0;
+                        const __m512 v = j < ns
+                            ? _mm512_i32gather_ps(sidx, (const float *) ((const char *) st->data + c0*st->nb[1]) + j, 4)
+                            : _mm512_loadu_ps((const float *) ((const char *) xt->data + (int64_t) (j - ns)*nb_tok + c0*xt->nb[1]));
+                        acc = i0 == 0 ? _mm512_mul_ps(v, wv[0]) : _mm512_fmadd_ps(v, wv[i0], acc);
+                    }
+                    _mm512_storeu_ps((float *) ((char *) dst->data + c0*dst->nb[0] + t*dst->nb[1]), acc);
+                }
+                continue;
+            }
+#endif
+            for (int t = 0; t < n_t; ++t) {
+                for (int c = c0; c < c1; ++c) {
+                    const float * w = (const float *) ((const char *) src1->data + c*src1->nb[1]);
+                    float sumf = 0.0f;
+                    for (int i0 = 0; i0 < nc; ++i0) {
+                        const int j = t + i0;
+                        const float v = j < ns ? *(const float *) ((const char *) st->data + c*st->nb[1] + j*sizeof(float))
+                                               : *(const float *) ((const char *) xt->data + (int64_t) (j - ns)*nb_tok + c*xt->nb[1]);
+                        sumf += v * w[i0];
+                    }
+                    *(float *) ((char *) dst->data + c*dst->nb[0] + t*dst->nb[1]) = sumf;
+                }
+            }
+        }
+        return;
+    }
+
 #if defined(__AVX512F__)
     // many tokens: per channel row, 16 consecutive outputs from contiguous loads of the sliding window, scattered
     // into the [d_inner, n_t] output (same summation order as below, but fused multiply-adds). GGML_CPU_CONV_VEC=0 (A/B: conv_v)
