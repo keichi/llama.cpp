@@ -3081,6 +3081,43 @@ static int ggml_cpu_try_fuse_ops(
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
+    if (node->op == GGML_OP_ADD) {
+        // chain of same-shape f32 ADDs accumulating into one tensor (MoE expert sum): one pass, one barrier
+        enum ggml_op ops[16] = { GGML_OP_ADD };
+        int n = 1;
+        while (n < 16) {
+            ops[n] = GGML_OP_ADD;
+            if (!ggml_can_fuse(cgraph, node_n, ops, n + 1) || cgraph->nodes[node_n + n]->src[0] != cgraph->nodes[node_n + n - 1]) break;
+            n++;
+        }
+        if (n >= 2) {
+            const struct ggml_tensor * s[17];
+            int ns = 0;
+            s[ns++] = node->src[0];
+            s[ns++] = node->src[1];
+            for (int k = 1; k < n; k++) s[ns++] = cgraph->nodes[node_n + k]->src[1];
+            bool ok = node->type == GGML_TYPE_F32 && node->nb[0] == sizeof(float);
+            for (int k = 0; k < ns && ok; k++) ok = s[k]->type == GGML_TYPE_F32 && s[k]->nb[0] == sizeof(float) && ggml_are_same_shape(s[k], node);
+            if (ok) {
+                struct ggml_tensor * dst = cgraph->nodes[node_n + n - 1];
+                enum { BLK = 64 };
+                const int64_t ne0 = dst->ne[0], nr = ggml_nrows(dst), nb = (ne0 + BLK - 1) / BLK;
+                for (int64_t it = params->ith; it < nr * nb; it += params->nth) {
+                    const int64_t ir = it / nb, j0 = (it % nb) * BLK, j1 = MIN(j0 + BLK, ne0);
+                    const int64_t i1 = ir % dst->ne[1], i2 = (ir / dst->ne[1]) % dst->ne[2], i3 = ir / (dst->ne[1] * dst->ne[2]);
+                    float acc[BLK] = { 0 };  // dst may alias a source: accumulate first, store last
+                    for (int k = 0; k < ns; k++) {
+                        const float * x = (const float *) ((const char *) s[k]->data + i1*s[k]->nb[1] + i2*s[k]->nb[2] + i3*s[k]->nb[3]);
+                        for (int64_t j = j0; j < j1; j++) acc[j - j0] += x[j];
+                    }
+                    float * y = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+                    for (int64_t j = j0; j < j1; j++) y[j] = acc[j - j0];
+                }
+                return n - 1;
+            }
+        }
+    }
+
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
@@ -3155,6 +3192,45 @@ static bool ggml_cpu_node_skip(const struct ggml_tensor * n) {
     return ggml_op_is_empty(n->op) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
 }
 
+// barrier elision (GGML_CPU_ELIDE=0 disables): after a light node (no work buffer, no shared chunk counter),
+// the next node may start without a barrier if it neither reads nor overwrites the light node's memory
+static int ggml_cpu_elide = -1;
+static bool ggml_cpu_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    const char * pa = a->data, * pb = b->data;
+    return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
+}
+static bool ggml_cpu_node_light(const struct ggml_tensor * n) {
+    switch (n->op) {
+        case GGML_OP_ADD: case GGML_OP_MUL: case GGML_OP_SCALE: case GGML_OP_CPY: case GGML_OP_CONT: case GGML_OP_DUP:
+        case GGML_OP_SET_ROWS: case GGML_OP_RMS_NORM: case GGML_OP_UNARY: case GGML_OP_GLU: case GGML_OP_CONCAT:
+        case GGML_OP_CLAMP: case GGML_OP_FILL: break;
+        default: return false;
+    }
+    for (int i = -1; i < GGML_MAX_SRC; i++) {
+        const struct ggml_tensor * t = i < 0 ? n : n->src[i];
+        if (!t) break;
+        if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_I32 && t->type != GGML_TYPE_I64) return false;
+    }
+    return true;
+}
+static bool ggml_cpu_node_is_solo(const struct ggml_tensor * n);
+static bool ggml_cpu_can_elide(const struct ggml_cgraph * g, int i) {
+    const struct ggml_tensor * a = g->nodes[i];
+    if (!ggml_cpu_node_light(a)) return false;
+    int j = i + 1;
+    while (j < g->n_nodes && ggml_cpu_node_skip(g->nodes[j])) j++;
+    if (j >= g->n_nodes) return false;
+    const struct ggml_tensor * b = g->nodes[j];
+    // ADD and RMS_NORM may start a fused run that reads sources of later nodes
+    if (ggml_cpu_node_is_solo(b) || b->op == GGML_OP_ADD || b->op == GGML_OP_RMS_NORM) return false;
+    if (ggml_cpu_overlap(a, b)) return false;
+    for (int k = 0; k < GGML_MAX_SRC; k++) {
+        if (b->src[k] && ggml_cpu_overlap(b->src[k], a)) return false;
+        if (a->src[k] && ggml_cpu_overlap(a->src[k], b)) return false;
+    }
+    return true;
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3183,6 +3259,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    int elided = 0;
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -3244,7 +3321,13 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         if (node_n + 1 < cgraph->n_nodes) {
-            ggml_barrier(state->threadpool);
+            // at most one elided barrier in a row: the node after next is checked against nothing
+            if (ggml_cpu_elide && n_fused == 0 && !elided && params.nth > 1 && ggml_cpu_can_elide(cgraph, node_n)) {
+                elided = 1;
+            } else {
+                elided = 0;
+                ggml_barrier(state->threadpool);
+            }
         }
         if (prof) { opprof_comp[pk] += pt1 - pt0; opprof_tot[pk] += opprof_now() - pt0; opprof_cnt[pk]++;
             if (pw >= 0) { opprof_wcomp[pw] += pt1 - pt0; opprof_wtot[pw] += opprof_now() - pt0; opprof_wcnt[pw]++; } }
@@ -3510,6 +3593,7 @@ static void ggml_cpu_dump_graph(const struct ggml_cgraph * g) {
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_cpu_dump_graph(cgraph);
     if (ggml_cpu_solo_bytes < 0) { const char * e = getenv("GGML_CPU_SOLO_BYTES"); ggml_cpu_solo_bytes = e ? atol(e) : 65536; }
+    if (ggml_cpu_elide < 0) { const char * e = getenv("GGML_CPU_ELIDE"); ggml_cpu_elide = e ? atoi(e) : 1; }
     if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") != NULL; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); } }
     ggml_cpu_init();
 
