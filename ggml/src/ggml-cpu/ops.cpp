@@ -8,6 +8,18 @@
 #include "unary-ops.h"
 #include "vec.h"
 
+// rows of elementwise producers shared out in contiguous blocks, like binary ops and the AMX matmul A conversion,
+// so a consumer mostly reads rows its own core wrote (cyclic sharing made the next matmul fetch nearly every row
+// from other cores' caches: hc_ffn_down A conversion 2.5 ms vs 0.16 ms at pp2048). GGML_CPU_ROWBLK=0 (A/B: rowblk)
+static inline bool ggml_cpu_rowblk(int64_t n, int ith, int nth, int64_t * r0, int64_t * r1) {
+    static const int env = getenv("GGML_CPU_ROWBLK") ? atoi(getenv("GGML_CPU_ROWBLK")) : 1;
+    if (!ggml_cpu_ab_pick("rowblk", env)) return false;
+    const int64_t dr = (n + nth - 1) / nth;
+    *r0 = MIN(n, dr * ith);
+    *r1 = MIN(n, *r0 + dr);
+    return true;
+}
+
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -4263,10 +4275,13 @@ static void ggml_compute_forward_rms_norm_f32(
     GGML_ASSERT(eps >= 0.0f);
 
     // rows of all dims are shared out together: ne01 alone can be tiny (qwen4exp hc: [n_embd, 4, n_tokens])
+    int64_t rb0 = 0, rb1 = 0;
+    const bool blk = ggml_cpu_rowblk(ne01*ne02*ne03, ith, nth, &rb0, &rb1);
     for (int64_t i03 = 0; i03 < ne03; i03++) {
         for (int64_t i02 = 0; i02 < ne02; i02++) {
             for (int64_t i01 = 0; i01 < ne01; i01++) {
-                if (((i03*ne02 + i02)*ne01 + i01) % nth != ith) {
+                const int64_t rr = (i03*ne02 + i02)*ne01 + i01;
+                if (blk ? (rr < rb0 || rr >= rb1) : rr % nth != ith) {
                     continue;
                 }
                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
@@ -11816,7 +11831,9 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
     static const int hc_vec = getenv("GGML_CPU_HC_VEC") ? atoi(getenv("GGML_CPU_HC_VEC")) : 1;
     if (ggml_cpu_ab_pick("hcvec", hc_vec) && nbx0 == sizeof(float) && nbd0 == sizeof(float) && (!gated || nbw0 == sizeof(float))) {
         const int64_t CH = 256, nch = (n_embd + CH - 1) / CH;
-        for (int64_t item = ith; item < n_tokens * nch; item += nth) {
+        int64_t ib0 = ith, ib1 = n_tokens * nch, istep = nth;
+        if (ggml_cpu_rowblk(n_tokens * nch, ith, nth, &ib0, &ib1)) istep = 1;
+        for (int64_t item = ib0; item < ib1; item += istep) {
             const int64_t it = item / nch, c0 = (item % nch) * CH, c1 = MIN(c0 + CH, n_embd);
             float * y = (float *) ((char *) dst->data + it*nbd1);
             int64_t i0 = c0;
@@ -11947,7 +11964,9 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     static const int hc_vec = getenv("GGML_CPU_HC_VEC") ? atoi(getenv("GGML_CPU_HC_VEC")) : 1;
     if (ggml_cpu_ab_pick("hcvec", hc_vec) && nbx0 == sizeof(float) && nbr0 == sizeof(float) && nbd0 == sizeof(float)) {
         const int64_t CH = 256, nch = (n_embd + CH - 1) / CH;
-        for (int64_t item = ith; item < n_tokens * hc * nch; item += nth) {
+        int64_t ib0 = ith, ib1 = n_tokens * hc * nch, istep = nth;
+        if (ggml_cpu_rowblk(n_tokens * hc * nch, ith, nth, &ib0, &ib1)) istep = 1;
+        for (int64_t item = ib0; item < ib1; item += istep) {
             const int64_t row = item / nch, c0 = (item % nch) * CH, c1 = MIN(c0 + CH, n_embd);
             const int64_t idst = row % hc, it = row / hc;
             const float * xr = (const float *) ((const char *) x->data + it*nbx1);
