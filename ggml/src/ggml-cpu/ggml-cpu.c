@@ -580,6 +580,8 @@ static _Thread_local int ggml_cpu_solo = 0;
 // 3 = the first GGML_CPU_SMALL_N threads, which alone run small (non-solo, non-big) MUL_MATs
 static _Thread_local int ggml_cpu_grp = 0;
 static int ggml_cpu_grp_a = -1, ggml_cpu_small_n = -1, ggml_cpu_small_now = 0;
+// GGML_CPU_SPINBAR=1: the whole-pool barrier uses the same spin barrier instead of `omp barrier` (A/B: spinbar)
+static int ggml_cpu_spinbar = -1, ggml_cpu_spinbar_now = 0;
 static int ggml_cpu_grp_now = 0, ggml_cpu_elide_now = 0;  // per graph (A/B may switch them)
 static long ggml_cpu_big_now = 0;
 struct ggml_cpu_gbar { _Alignas(64) atomic_int count; _Alignas(64) atomic_int phase; };
@@ -601,8 +603,12 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     if (ggml_cpu_solo) {
         return;
     }
-    if (ggml_cpu_grp) {
+    if (ggml_cpu_grp || ggml_cpu_spinbar_now) {
         const int nt = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
+        if (!ggml_cpu_grp) {
+            if (nt > 1) ggml_cpu_gbarrier(&ggml_cpu_gbar[1], nt);
+            return;
+        }
         ggml_cpu_gbarrier(&ggml_cpu_gbar[ggml_cpu_grp - 1], ggml_cpu_grp == 1 ? ggml_cpu_grp_now : ggml_cpu_grp == 2 ? nt : ggml_cpu_small_now);
         return;
     }
@@ -3346,7 +3352,7 @@ static long ggml_cpu_big_bytes = -1;
 // in-process A/B: with GGML_CPU_AB=<feature> the feature is off / on for alternate graphs of >= 1000 nodes
 // (decode steps share one model load, so memory placement is the same for both), mean wall time per state at exit.
 // features: mmid_fast (AMX MUL_MAT_ID few-row path), group (GGML_CPU_GROUP_A), elide (GGML_CPU_ELIDE=1),
-// small (GGML_CPU_SMALL_N), nosplitk (AMX M=1 split-K off), siblings (GGML_CPU_SIBLINGS), mm_fast (GGML_AMX_MM_FAST), glu (GGML_CPU_FUSE_GLU)
+// small (GGML_CPU_SMALL_N), nosplitk (AMX M=1 split-K off), siblings (GGML_CPU_SIBLINGS), mm_fast (GGML_AMX_MM_FAST), glu (GGML_CPU_FUSE_GLU), spinbar (GGML_CPU_SPINBAR)
 static const char * ggml_cpu_ab_feat = NULL;
 static int    ggml_cpu_ab_state = 0, ggml_cpu_ab_init = 0;
 static double ggml_cpu_ab_t[2];
@@ -3837,6 +3843,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     if (ggml_cpu_elide < 0) { const char * e = getenv("GGML_CPU_ELIDE"); ggml_cpu_elide = e ? atoi(e) : 0; }
     if (ggml_cpu_grp_a < 0) { const char * e = getenv("GGML_CPU_GROUP_A"); ggml_cpu_grp_a = e ? atoi(e) : 0; }
     if (ggml_cpu_small_n < 0) { const char * e = getenv("GGML_CPU_SMALL_N"); ggml_cpu_small_n = e ? atoi(e) : 0; }
+    if (ggml_cpu_spinbar < 0) { const char * e = getenv("GGML_CPU_SPINBAR"); ggml_cpu_spinbar = e ? atoi(e) : 0; }
     if (ggml_cpu_big_bytes < 0) { const char * e = getenv("GGML_CPU_BIG_BYTES"); ggml_cpu_big_bytes = e ? atol(e) : 8l << 20; }
     if (!ggml_cpu_ab_init) {
         ggml_cpu_ab_init = 1;
@@ -3850,6 +3857,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     ggml_cpu_big_now   = ggml_cpu_ab_pick("group", 1) ? ggml_cpu_big_bytes : LONG_MAX;
     ggml_cpu_elide_now = ggml_cpu_ab_pick("elide", ggml_cpu_elide);
     ggml_cpu_small_now = ggml_cpu_ab_pick("small", 1) ? ggml_cpu_small_n : 0;
+    ggml_cpu_spinbar_now = ggml_cpu_ab_pick("spinbar", ggml_cpu_spinbar);
     if (ggml_cpu_elide_now) ggml_cpu_elide_prepare(cgraph);
     if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") != NULL; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); } }
     ggml_cpu_init();
