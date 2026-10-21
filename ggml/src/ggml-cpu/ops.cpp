@@ -10120,6 +10120,38 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int ir1 = MIN(ir0 + dr, nr);
     const int ir  = ir1 - ir0;
 
+#if defined(__AVX512F__)
+    // many tokens: per channel row, 16 consecutive outputs from contiguous loads of the sliding window, scattered
+    // into the [d_inner, n_t] output (same products and summation order as below). GGML_CPU_CONV_VEC=0 (A/B: conv_v)
+    static const int conv_vec = getenv("GGML_CPU_CONV_VEC") ? atoi(getenv("GGML_CPU_CONV_VEC")) : 1;
+    if (n_t >= 16 && nc <= 8 && dst->nb[0] == sizeof(float) && dst->nb[1] / sizeof(float) * 15 < INT32_MAX &&
+        ggml_cpu_ab_pick("conv_v", conv_vec)) {
+        const __m512i oidx = _mm512_mullo_epi32(_mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
+                                                _mm512_set1_epi32((int) (dst->nb[1] / sizeof(float))));
+        for (int i3 = 0; i3 < n_s; ++i3) {
+            for (int i1 = ir0; i1 < ir1; ++i1) {
+                const float * srow = (const float *) ((const char *) src0->data + i1*src0->nb[1] + i3*src0->nb[2]);
+                const float * c    = (const float *) ((const char *) src1->data + i1*src1->nb[1]);
+                float * x = (float *) ((char *) dst->data + i1*dst->nb[0] + i3*dst->nb[2]);
+                __m512 cw[8];
+                for (int i0 = 0; i0 < nc; ++i0) cw[i0] = _mm512_set1_ps(c[i0]);
+                int i2 = 0;
+                for (; i2 + 16 <= n_t; i2 += 16) {
+                    __m512 acc = _mm512_mul_ps(_mm512_loadu_ps(srow + i2), cw[0]);
+                    for (int i0 = 1; i0 < nc; ++i0) acc = _mm512_fmadd_ps(_mm512_loadu_ps(srow + i2 + i0), cw[i0], acc);
+                    _mm512_i32scatter_ps(x + (size_t) i2 * (dst->nb[1] / sizeof(float)), oidx, acc, 4);
+                }
+                for (; i2 < n_t; ++i2) {
+                    float sumf = 0.0f;
+                    for (int i0 = 0; i0 < nc; ++i0) sumf += srow[i2 + i0] * c[i0];
+                    x[(size_t) i2 * (dst->nb[1] / sizeof(float))] = sumf;
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     for (int i3 = 0; i3 < n_s; ++i3) {
         for (int i2 = 0; i2 < n_t; ++i2) {
             // {d_conv - 1 + n_t, d_inner, n_seqs}
