@@ -11670,6 +11670,11 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
 
     static const int gdn_dbg = getenv("GGML_CPU_GDN_DBG") ? atoi(getenv("GGML_CPU_GDN_DBG")) : 0;
     const int64_t tp0 = gdn_dbg ? ggml_time_us() : 0;
+    // flush denormals to zero while this runs: strongly decaying heads make denormal decay factors and state
+    // entries, and the microcode assists made those threads 2x slower (5.5-6 ms vs 2.5 ms). GGML_CPU_GDN_FTZ=0 keeps them
+    static const int ftz = getenv("GGML_CPU_GDN_FTZ") ? atoi(getenv("GGML_CPU_GDN_FTZ")) : 1;
+    const unsigned int csr = _mm_getcsr();
+    if (ftz) _mm_setcsr(csr | 0x8040);  // FTZ | DAZ
     // phase 1: per (seq, head, chunk)
     {
         const int64_t n1 = NS * H * nch;
@@ -11826,6 +11831,7 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
             if (slot < K) store_state(slot);
         }
     }
+    if (ftz) _mm_setcsr(csr);
     if (gdn_dbg && (gdn_dbg >= 2 || params->ith == 0 || params->ith == params->nth - 1)) {
         fprintf(stderr, "gdnchunk ith=%d phase1 %lld wait %lld phase2 %lld us (items %lld)\n", params->ith, (long long) (tp1 - tp0),
             (long long) (tp2 - tp1), (long long) (ggml_time_us() - tp2), (long long) (b1 - b0));
