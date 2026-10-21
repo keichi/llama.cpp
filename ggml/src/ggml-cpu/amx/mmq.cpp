@@ -2865,6 +2865,65 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
         return;
     }
 
+    // balanced: items = (strip, 32-row block) in strip-major order, an equal contiguous range per thread (whole
+    // strips per thread left 3 strips on some threads and 2 on others for attn_qkv: 320 strips, 128 threads).
+    // The thread's strips are dequantized once, then row blocks run outermost (A block reused across strips).
+    // GGML_AMX_BF16_BAL=0 disables (A/B: bf16bal)
+    {
+        static const int bal_env = getenv("GGML_AMX_BF16_BAL") ? atoi(getenv("GGML_AMX_BF16_BAL")) : 1;
+        int i0, i1;
+        balance211(NBc * MB, params->nth, params->ith, i0, i1);
+        const int cb0 = i0 / MB, cb1 = i1 > i0 ? (i1 - 1) / MB + 1 : cb0, nst = cb1 - cb0;
+        if (ggml_cpu_ab_pick("bf16bal", bal_env) && !dbg && nst <= 12) {
+            if (i0 >= i1) return;
+            amx_tile_config_bf16();
+            alignas(64) float ctmp[32 * 32];
+            thread_local std::vector<ggml_bf16_t> Bm;
+            if (Bm.size() < (size_t) nst * 2 * KB * 512) Bm.resize((size_t) nst * 2 * KB * 512);
+            for (int si = 0; si < nst; ++si) {
+                for (int t = 0; t < 2; ++t) {
+                    for (int kb = 0; kb < KB; ++kb) {
+                        amx_dequant_q8_0_tile_bf16(Bm.data() + (((size_t) si * 2 + t) * KB + kb) * 512,
+                            (const char *) src0->data + PACKED_INDEX((cb0 + si) * 2 + t, kb, KB, TILE_SIZE));
+                    }
+                }
+            }
+            for (int mb = 0; mb < MB; ++mb) {
+                const int r = mb * 32;
+                for (int si = 0; si < nst; ++si) {
+                    const int item = (cb0 + si) * MB + mb;
+                    if (item < i0 || item >= i1) continue;
+                    const ggml_bf16_t * B = Bm.data() + (size_t) si * 2 * KB * 512;
+                    _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
+                    for (int kb = 0; kb < KB; ++kb) {
+                        _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
+                        _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
+                        _tile_loadd(0, B + (size_t) kb * 512, 64);
+                        _tile_loadd(1, B + ((size_t) KB + kb) * 512, 64);
+                        _tile_dpbf16ps(4, 2, 0);
+                        _tile_dpbf16ps(5, 3, 0);
+                        _tile_dpbf16ps(6, 2, 1);
+                        _tile_dpbf16ps(7, 3, 1);
+                    }
+                    float * C = (float *) dst->data + (size_t) r * ldc + (cb0 + si) * 32;
+                    if (r + 32 <= M) {
+                        _tile_stored(4, C, ldc * sizeof(float));
+                        _tile_stored(5, C + 16 * ldc, ldc * sizeof(float));
+                        _tile_stored(6, C + 16, ldc * sizeof(float));
+                        _tile_stored(7, C + 16 * ldc + 16, ldc * sizeof(float));
+                    } else {
+                        _tile_stored(4, ctmp, 32 * sizeof(float));
+                        _tile_stored(5, ctmp + 16 * 32, 32 * sizeof(float));
+                        _tile_stored(6, ctmp + 16, 32 * sizeof(float));
+                        _tile_stored(7, ctmp + 16 * 32 + 16, 32 * sizeof(float));
+                        for (int rr = 0; rr < M - r; ++rr) memcpy(C + (size_t) rr * ldc, ctmp + rr * 32, 32 * sizeof(float));
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     const int MC = NBc >= params->nth ? 1 : std::max(1, std::min(MB, (2 * params->nth + NBc - 1) / NBc));  // row chunks per strip
     int ib, ie;
     balance211(NBc * MC, params->nth, params->ith, ib, ie);
