@@ -3684,7 +3684,9 @@ static void amx_mm_bf16_multi(const ggml_compute_params * params, struct ggml_te
     // 10 MB of A per thread). Each thread dequantizes its own strips K-chunk by chunk (KC k-blocks), keeps the
     // partial sums of its (row block, strip) tiles in a private buffer and writes them at the end.
     static const int grid_env = getenv("GGML_AMX_BF16_GRID") ? atoi(getenv("GGML_AMX_BF16_GRID")) : 1;
-    if (ggml_cpu_ab_pick("bf16grid", grid_env)) {
+    // with at least 2 strips per thread the 1D split is faster (attn_qkv 30.5 vs 27.9 TFLOPS), with fewer the grid
+    // (ssm_out 19.2 -> 27.7, hc_down 4.8 -> 9.1). GGML_AMX_BF16_GRID=2 uses the grid for every shape
+    if (ggml_cpu_ab_pick("bf16grid", grid_env) && (grid_env >= 2 || NT < 2 * params->nth)) {
         const int nth = params->nth;
         int RG = 1;
         double best = 1e300;
