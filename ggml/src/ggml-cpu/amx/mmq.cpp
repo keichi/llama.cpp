@@ -2699,7 +2699,7 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     ggml_barrier(params->threadpool);
 
     {
-        static const int env_2d = getenv("GGML_AMX_BF16_2D") ? atoi(getenv("GGML_AMX_BF16_2D")) : 1;
+        static const int env_2d = getenv("GGML_AMX_BF16_2D") ? atoi(getenv("GGML_AMX_BF16_2D")) : 0;  // measured slower (qkv 0.89 -> 1.22 ms)
         static const long max_mb = getenv("GGML_AMX_BF16_2D_MB") ? atol(getenv("GGML_AMX_BF16_2D_MB")) : 192;
         if (ggml_cpu_ab_pick("bf16_2d", env_2d) && (long) ((size_t) N * K * 2 >> 20) <= max_mb && amx_mm_bf16_2d(params, dst, A, Mp)) {
             return;
@@ -2910,7 +2910,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
     static const int bf16_all = getenv("GGML_AMX_BF16_ALL") ? atoi(getenv("GGML_AMX_BF16_ALL")) : 0;
     if (dst->src[0]->type == GGML_TYPE_Q8_0 && dst->ne[1] >= bf16_min_m && dst->ne[2] == 1 && dst->ne[3] == 1 &&
         dst->src[1]->type == GGML_TYPE_F32 && dst->ne[0] % 32 == 0 &&
-        (bf16_all || dst->ne[0] / 32 >= params->nth || !getenv("GGML_AMX_BF16_2D") || atoi(getenv("GGML_AMX_BF16_2D")) != 0) &&
+        (bf16_all || dst->ne[0] / 32 >= params->nth || (getenv("GGML_AMX_BF16_2D") && atoi(getenv("GGML_AMX_BF16_2D")) != 0)) &&
         ggml_cpu_ab_pick("bf16", bf16_env)) {
         amx_mm_bf16(params, dst);
         return;
