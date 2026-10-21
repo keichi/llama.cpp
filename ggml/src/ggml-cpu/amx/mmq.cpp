@@ -4135,6 +4135,9 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
     const size_t strip = (size_t) 2 * 2 * KB * 512;
     const __m512i col_idx = _mm512_set_epi32(15 * 16, 14 * 16, 13 * 16, 12 * 16, 11 * 16, 10 * 16, 9 * 16, 8 * 16,
                                              7 * 16, 6 * 16, 5 * 16, 4 * 16, 3 * 16, 2 * 16, 16, 0);
+    static const int dbg = getenv("GGML_CPU_F32_AMX_DBG") ? atoi(getenv("GGML_CPU_F32_AMX_DBG")) : 0;
+    const int64_t t0 = dbg ? ggml_time_us() : 0;
+    int64_t t1 = 0, t2 = 0;
     {
         // A rows, then B tiles (one thread per 16-col x 32-k tile, so no two threads write the same cache line),
         // split into bf16 hi / lo
@@ -4167,7 +4170,9 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
             }
         }
     }
+    if (dbg) t1 = ggml_time_us();
     ggml_barrier(params->threadpool);
+    if (dbg) t2 = ggml_time_us();
 
     amx_tile_config_bf16();
     alignas(64) float ctmp[32 * 32];
@@ -4202,6 +4207,10 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
             _tile_stored(6, ctmp + 16, 128); _tile_stored(7, ctmp + 16 * 32 + 16, 128);
             for (int64_t rr = 0; rr < M - r; ++rr) memcpy(C + rr * ldc, ctmp + rr * 32, 32 * sizeof(float));
         }
+    }
+    if (dbg && (params->ith == 0 || params->ith == params->nth - 1)) {
+        fprintf(stderr, "f32amx ith %d: convert %lld us, barrier %lld us, compute %lld us (items %d)\n", params->ith,
+            (long long) (t1 - t0), (long long) (t2 - t1), (long long) (ggml_time_us() - t2), ie - ib);
     }
     return 1;
 }
