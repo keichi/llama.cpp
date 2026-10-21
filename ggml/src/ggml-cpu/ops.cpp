@@ -11817,7 +11817,7 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
             if (slot < K) store_state(slot);
         }
     }
-    if (gdn_dbg && (params->ith == 0 || params->ith == params->nth - 1)) {
+    if (gdn_dbg && (gdn_dbg >= 2 || params->ith == 0 || params->ith == params->nth - 1)) {
         fprintf(stderr, "gdnchunk ith=%d phase1 %lld wait %lld phase2 %lld us (items %lld)\n", params->ith, (long long) (tp1 - tp0),
             (long long) (tp2 - tp1), (long long) (ggml_time_us() - tp2), (long long) (b1 - b0));
     }
