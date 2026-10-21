@@ -2517,34 +2517,36 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
             // Q4_K, Q5_K, Q6_K, IQ4_XS handles 8 TILE_K per blck_size
             GGML_ASSERT(TILE_K == blck_size || TILE_K * 8 == blck_size);
 
-            parallel_for_ggml(params, n_batch * M, [&](int begin, int end) {
-                for (int idx = begin; idx < end; ++idx) {
+            // fewer rows than threads (decode): split each row into S block ranges instead of leaving threads idle
+            const int KBq = K / blck_size;
+            const int R = n_batch * M;
+            const int S = std::max(1, std::min(params->nth / R, KBq / 8));
+            parallel_for_ggml(params, R * S, [&](int begin, int end) {
+                for (int it = begin; it < end; ++it) {
+                    int idx = it / S, p = it % S;
                     int batch_idx = idx / M;
                     int m         = idx % M;
+                    int kb0 = (int) ((int64_t) p * KBq / S), kb1 = (int) ((int64_t) (p + 1) * KBq / S);
                     int64_t src1_offset = ggml_batch_offset(src1, batch_idx, ne2);
                     const float * A_data = (const float *)((const char *)src1->data + src1_offset);
                     char * wdata_batch = (char *)wdata + batch_idx * M * row_size_A;
-                    from_float<vec_dot_type>(A_data + m * K, wdata_batch + m * row_size_A, K);
+                    from_float<vec_dot_type>(A_data + m * K + kb0 * blck_size, wdata_batch + m * row_size_A + kb0 * sizeof(vec_dot_type), (kb1 - kb0) * blck_size);
                 }
             });
         });
  // }
 
-    ggml_barrier(params->threadpool);
-
     // M == 1, or 2..4 rows of Q8_0 (VNNI multi-row kernel): N blocks of 64, K optionally split
-    if (M == 1 || (M <= 4 && TYPE == GGML_TYPE_Q8_0 && N % 64 == 0)) {
-        // MB = 1 and handle 8 tiles in each block
-        constexpr int kTilesN = 4;
-        constexpr int BLOCK_N = TILE_N * kTilesN;
-        const int NB = div_up(N, BLOCK_N);
-
-        // few N blocks (e.g. qwen4exp hc [10240,320] -> 5 blocks) leave threads idle or unbalanced:
-        // also split K into KS slices (>= 8 blocks each), write partial sums, reduce after a barrier
-        int KS = 1;
+    const bool vnni_path = M == 1 || (M <= 4 && TYPE == GGML_TYPE_Q8_0 && N % 64 == 0);
+    constexpr int kTilesN = 4;
+    const int NB_vnni = div_up(N, TILE_N * kTilesN);
+    // NOTE: one process-wide scratch buffer; fine while a single graph computes at a time
+    static std::vector<float> partial;
+    int KS = 1;
+    if (vnni_path) {
         GGML_DISPATCH_QTYPES(TYPE, [&] {
             const int KB = K / blck_size;
-            const int work = (int) n_batch * NB;
+            const int work = (int) n_batch * NB_vnni;
             // GGML_AMX_SPLITK = target work items per thread (default 4); 0 = split only when items < threads
             static const int items_per_thread = getenv("GGML_AMX_SPLITK") ? atoi(getenv("GGML_AMX_SPLITK")) : 4;
             const int target = std::max(1, items_per_thread) * params->nth;
@@ -2552,15 +2554,20 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                 KS = std::max(1, std::min(items_per_thread == 0 ? params->nth / work : (target + work - 1) / work, KB / 8));
             }
         });
-        // NOTE: one process-wide scratch buffer; fine while a single graph computes at a time
-        static std::vector<float> partial;
-        if (KS > 1) {
-            if (params->ith == 0 && partial.size() < (size_t) KS * n_batch * M * N) {
-                partial.resize((size_t) KS * n_batch * M * N);
-            }
-            ggml_barrier(params->threadpool);
+        // thread 0 grows the scratch buffer before the quantization barrier, so no extra barrier is needed
+        if (KS > 1 && params->ith == 0 && partial.size() < (size_t) KS * n_batch * M * N) {
+            partial.resize((size_t) KS * n_batch * M * N);
         }
+    }
 
+    ggml_barrier(params->threadpool);
+
+    if (vnni_path) {
+        constexpr int BLOCK_N = TILE_N * kTilesN;
+        const int NB = NB_vnni;
+
+        // few N blocks (e.g. qwen4exp hc [10240,320] -> 5 blocks) leave threads idle or unbalanced:
+        // also split K into KS slices (>= 8 blocks each), write partial sums, reduce after a barrier
         parallel_for_ggml(params, n_batch * NB * KS, [&](int begin, int end) {
             GGML_DISPATCH_QTYPES(TYPE, [&] {
                 const int KB = K / blck_size;
@@ -2719,11 +2726,15 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
         ggml_barrier(params->threadpool);
 
         // quantize activations in expert order
-        parallel_for_ggml(params, R, [&](int begin, int end) {
-            for (int r = begin; r < end; ++r) {
+        // fewer rows than threads (decode): split rows into S block ranges
+        const int S = std::max(1, std::min(params->nth / R, KB / 8));
+        parallel_for_ggml(params, R * S, [&](int begin, int end) {
+            for (int it = begin; it < end; ++it) {
+                const int r = it / S, p = it % S;
+                const int kb0 = (int) ((int64_t) p * KB / S), kb1 = (int) ((int64_t) (p + 1) * KB / S);
                 const int t = rows[r] / n_used, s = rows[r] % n_used;
                 const float * a = (const float *) ((const char *) src1->data + (s % src1->ne[1]) * src1->nb[1] + t * src1->nb[2]);
-                from_float<vec_dot_type>(a, qa + (size_t) r * row_size_A, K);
+                from_float<vec_dot_type>(a + kb0 * blck_size, qa + (size_t) r * row_size_A + kb0 * sizeof(vec_dot_type), (kb1 - kb0) * blck_size);
             }
         });
         ggml_barrier(params->threadpool);
