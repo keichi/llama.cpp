@@ -4569,9 +4569,11 @@ static bool amx_mm_f32_ok(const struct ggml_tensor * dst) {
     // slower (router 2560x512x512: 384 -> 663 us), 2 diagnostic
     static const int env = getenv("GGML_CPU_F32_AMX") ? atoi(getenv("GGML_CPU_F32_AMX")) : 3;
     if (env == 3 && !(a->buffer && ggml_backend_buffer_get_usage(a->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) return false;
-    return env && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+    // f32 weights (router), or bf16 weights in the cached mode (qwen4exp indexer q / k projections)
+    const bool wbf16 = a->type == GGML_TYPE_BF16 && env == 3 && a->nb[0] == 2;
+    return env && (a->type == GGML_TYPE_F32 || wbf16) && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 && a->ne[0] % 32 == 0 && a->ne[1] % 32 == 0 &&
-        b->ne[1] >= 32 && a->nb[0] == 4 && b->nb[0] == 4 && dst->nb[0] == 4;
+        b->ne[1] >= 32 && (a->nb[0] == 4 || wbf16) && b->nb[0] == 4 && dst->nb[0] == 4;
 }
 
 extern "C" size_t ggml_cpu_amx_mm_f32_wsize(const struct ggml_tensor * dst) {
@@ -4638,10 +4640,16 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
                 ggml_bf16_t * base = B + cb * strip;
                 int32_t * th = (int32_t *) (base + (t * KB + kb) * 512), * tl = (int32_t *) (base + ((2 + t) * KB + kb) * 512);
                 for (int j = 0; j < 16; ++j) {
-                    const float * wr = (const float *) ((const char *) W->data + (cb * 32 + t * 16 + j) * W->nb[1]) + kb * 32;
-                    const __m512 lo = _mm512_loadu_ps(wr), hi = _mm512_loadu_ps(wr + 16);
-                    const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
-                    const __m512i wl = (__m512i) _mm512_cvtne2ps_pbh(_mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w)));
+                    __m512i w, wl;
+                    if (W->type == GGML_TYPE_BF16) {
+                        w = _mm512_loadu_si512((const char *) W->data + (cb * 32 + t * 16 + j) * W->nb[1] + kb * 64);
+                        wl = _mm512_setzero_si512();
+                    } else {
+                        const float * wr = (const float *) ((const char *) W->data + (cb * 32 + t * 16 + j) * W->nb[1]) + kb * 32;
+                        const __m512 lo = _mm512_loadu_ps(wr), hi = _mm512_loadu_ps(wr + 16);
+                        w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
+                        wl = (__m512i) _mm512_cvtne2ps_pbh(_mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w)));
+                    }
                     _mm512_i32scatter_epi32(th + j, col_idx, w, 4);
                     _mm512_i32scatter_epi32(tl + j, col_idx, wl, 4);
                 }

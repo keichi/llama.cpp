@@ -1303,6 +1303,11 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    // f32 / bf16 weights x f32 prefill on AMX-BF16 (router, indexer projections), before the generic paths
+    if (!params->use_ref && ggml_cpu_amx_mm_f32(params, dst)) {
+        return;
+    }
+
     // If tiled is supported, it will execute the full op here and we return
     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
         return;
@@ -1365,10 +1370,6 @@ void ggml_compute_forward_mul_mat(
             }
             return;
         }
-    }
-
-    if (!params->use_ref && ggml_cpu_amx_mm_f32(params, dst)) {
-        return;
     }
 
     // TODO: extract to "extra_op"
