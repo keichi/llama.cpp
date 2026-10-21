@@ -2085,6 +2085,32 @@ static void ggml_compute_forward_concat_f32(
     const int64_t nbk = (nr + TB - 1)/TB;
     const bool    cont0 = dim == 0 && nb00 == sizeof(float) && nb10 == sizeof(float) && nb0 == sizeof(float);
 
+#if defined(__AVX512F__)
+    // dim 0 with a transposed src1 (qwen4exp / delta-net conv input: concat(state, transpose(x))): per row, gather
+    // 16 tokens of src1 at a time instead of one element per index computation. GGML_CPU_CONCAT_T=0 (A/B: concat_t)
+    static const int concat_t = getenv("GGML_CPU_CONCAT_T") ? atoi(getenv("GGML_CPU_CONCAT_T")) : 1;
+    if (dim == 0 && nb00 == sizeof(float) && nb0 == sizeof(float) && nb11 == sizeof(float) && nb10 % sizeof(float) == 0 &&
+        (int64_t) (nb10 / sizeof(float)) * 15 < INT32_MAX && ggml_cpu_ab_pick("concat_t", concat_t)) {
+        const __m512i idx = _mm512_mullo_epi32(_mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
+                                               _mm512_set1_epi32((int) (nb10 / sizeof(float))));
+        const int64_t dr = (nr + nth - 1)/nth, r0 = dr*ith, r1 = MIN(r0 + dr, nr);
+        for (int64_t r = r0; r < r1; r++) {
+            const int64_t i3 = r/(ne1*ne2), i2 = (r/ne1)%ne2, i1 = r%ne1;
+            float * y = (float *)((char *)dst->data + i1*nb1 + i2*nb2 + i3*nb3);
+            memcpy(y, (const char *)src0->data + i1*nb01 + i2*nb02 + i3*nb03, ne00*sizeof(float));
+            const char * b = (const char *)src1->data + i1*nb11 + i2*nb12 + i3*nb13;
+            int64_t t = 0;
+            for (; t + 16 <= ne10; t += 16) {
+                _mm512_storeu_ps(y + ne00 + t, _mm512_i32gather_ps(idx, (const float *) (b + t*nb10), 4));
+            }
+            for (; t < ne10; t++) {
+                y[ne00 + t] = *(const float *) (b + t*nb10);
+            }
+        }
+        return;
+    }
+#endif
+
     for (int64_t bk = ith; bk < nbk; bk += nth) {
         const int64_t r0 = bk*TB;
         const int64_t r1 = MIN(r0 + TB, nr);
