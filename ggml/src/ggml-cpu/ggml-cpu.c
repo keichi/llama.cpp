@@ -3192,7 +3192,7 @@ static bool ggml_cpu_node_skip(const struct ggml_tensor * n) {
     return ggml_op_is_empty(n->op) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
 }
 
-// barrier elision (GGML_CPU_ELIDE=0 disables): after a light node (no work buffer, no shared chunk counter),
+// barrier elision (GGML_CPU_ELIDE=1 enables; off by default: slower on qwen4exp decode, 17.9 vs 18.4 t/s at 32t): after a light node (no work buffer, no shared chunk counter),
 // the next node may start without a barrier if it neither reads nor overwrites the light node's memory
 static int ggml_cpu_elide = -1;
 static bool ggml_cpu_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
@@ -3593,7 +3593,7 @@ static void ggml_cpu_dump_graph(const struct ggml_cgraph * g) {
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_cpu_dump_graph(cgraph);
     if (ggml_cpu_solo_bytes < 0) { const char * e = getenv("GGML_CPU_SOLO_BYTES"); ggml_cpu_solo_bytes = e ? atol(e) : 65536; }
-    if (ggml_cpu_elide < 0) { const char * e = getenv("GGML_CPU_ELIDE"); ggml_cpu_elide = e ? atoi(e) : 1; }
+    if (ggml_cpu_elide < 0) { const char * e = getenv("GGML_CPU_ELIDE"); ggml_cpu_elide = e ? atoi(e) : 0; }
     if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") != NULL; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); } }
     ggml_cpu_init();
 
