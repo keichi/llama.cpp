@@ -19,6 +19,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <sstream>
@@ -2267,8 +2268,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
     if (selected_experts == nullptr) {
-        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
-        cb(selected_experts->src[0], "ffn_moe_argsort", il);
+        // partial sort (top-k) instead of a full argsort of all n_expert scores: 512 -> 10 took ~36 us per layer on CPU.
+        // LLAMA_MOE_ARGSORT=1 restores the full argsort (top-k does not keep the order of the selected experts)
+        static const bool use_argsort = getenv("LLAMA_MOE_ARGSORT") && atoi(getenv("LLAMA_MOE_ARGSORT")) != 0;
+        if (use_argsort) {
+            selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+            cb(selected_experts->src[0], "ffn_moe_argsort", il);
+        } else {
+            selected_experts = ggml_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+        }
     }
     cb(selected_experts, "ffn_moe_topk", il);
 
