@@ -11617,7 +11617,7 @@ size_t ggml_cpu_gdn_chunk_wsize(const ggml_tensor * dst, int nth) {
     const int64_t S_v = v->ne[0], H = v->ne[1], T = v->ne[2], NS = v->ne[3];
     const int64_t nch = T / GDN_C;
     if (nch < 2 || S_v % 16 || S_v > 256 || dst->src[3]->ne[0] != 1) return 0;
-    const size_t per_chunk = (size_t) 2 * GDN_C * GDN_C + GDN_C + (size_t) GDN_C * S_v;
+    const size_t per_chunk = (size_t) 2 * GDN_C * GDN_C + 2 * GDN_C + (size_t) GDN_C * S_v;
     const size_t per_thread = (size_t) S_v * 16 + (size_t) 4 * GDN_C * 16 + 64;
     return (NS * H * nch * per_chunk + (size_t) nth * per_thread) * sizeof(float) + 256;
 }
@@ -11639,7 +11639,7 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
     const int64_t neq1 = src_q->ne[1], nek1 = src_k->ne[1];
     const int64_t rq3 = NS / src_q->ne[3], rk3 = NS / src_k->ne[3];
     const float scale = 1.0f / sqrtf((float) D);
-    const size_t per_chunk = (size_t) 2 * C * C + C + (size_t) C * D;
+    const size_t per_chunk = (size_t) 2 * C * C + 2 * C + (size_t) C * D;  // L | M | gamma | exp(G_{C-1} - G_s) | decayed k
     float * wbase = (float *) GGML_PAD((uintptr_t) params->wdata, 64);
     // GGML_CPU_GDN_OWNBUF=1 (default): phase 1 writes to a buffer of its own instead of the shared work buffer,
     // whose lines the previous ops left in every core's cache (writing there first invalidates all those copies)
@@ -11676,7 +11676,7 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
         const int64_t dr = (n1 + params->nth - 1) / params->nth, a0 = std::min(n1, dr * params->ith), a1 = std::min(n1, a0 + dr);
         for (int64_t it = a0; it < a1; ++it) {
             const int64_t sq = it / (H * nch), h = (it / nch) % H, c = it % nch, t0 = c * C;
-            float * L = wbase + it * per_chunk, * Mq = L + C * C, * gam = Mq + C * C, * Kt = gam + C;
+            float * L = wbase + it * per_chunk, * Mq = L + C * C, * gam = Mq + C * C, * ed = gam + C, * Kt = ed + C;
             alignas(64) float G[GDN_C];
             float acc = 0.0f;
             for (int64_t r = 0; r < C; ++r) { acc += gval(sq, h, t0 + r); G[r] = acc; gam[r] = expf(acc); }
@@ -11712,8 +11712,9 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
                     _mm512_storeu_ps(Mq + r * C + u * 16, _mm512_maskz_mul_ps(le, e, qk[u]));
                     _mm512_storeu_ps(L + r * C + u * 16, _mm512_maskz_mul_ps(lt, _mm512_mul_ps(vb, e), kk[u]));
                 }
-                const __m512 ed = _mm512_set1_ps(expf(G[C - 1] - G[r]));
-                for (int64_t i = 0; i < D; i += 16) _mm512_storeu_ps(Kt + r * D + i, _mm512_mul_ps(ed, _mm512_loadu_ps(kr + i)));
+                ed[r] = expf(G[C - 1] - G[r]);
+                const __m512 edv = _mm512_set1_ps(ed[r]);
+                for (int64_t i = 0; i < D; i += 16) _mm512_storeu_ps(Kt + r * D + i, _mm512_mul_ps(edv, _mm512_loadu_ps(kr + i)));
             }
         }
     }
@@ -11735,7 +11736,7 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
         for (int64_t i = 0; i < D; ++i) for (int jj = 0; jj < 16; ++jj) Sb[i * 16 + jj] = sin[(j0 + jj) * D + i];
         for (int64_t c = 0; c < nch; ++c) {
             const int64_t t0 = c * C;
-            const float * L = wbase + ((sq * H + h) * nch + c) * per_chunk, * Mq = L + C * C, * gam = Mq + C * C, * Kt = gam + C;
+            const float * L = wbase + ((sq * H + h) * nch + c) * per_chunk, * Mq = L + C * C, * gam = Mq + C * C, * ed = gam + C, * Kt = ed + C;
             // S0^T k_r and S0^T q_r for 4 rows at a time (8 independent FMA chains)
             for (int64_t r = 0; r < C; r += 4) {
                 const float * kr[4], * qr[4];
@@ -11783,7 +11784,7 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
             if (localkt) {
                 // fold the decay exp(G_{C-1} - G_s) into D: S += sum_s k_s (e_s D_s)
                 for (int64_t s3 = 0; s3 < C; ++s3) {
-                    _mm512_storeu_ps(Dm + s3 * 16, _mm512_mul_ps(_mm512_set1_ps(gam[C - 1] / gam[s3]), _mm512_loadu_ps(Dm + s3 * 16)));
+                    _mm512_storeu_ps(Dm + s3 * 16, _mm512_mul_ps(_mm512_set1_ps(ed[s3]), _mm512_loadu_ps(Dm + s3 * 16)));  // not gamma ratios: gamma underflows
                 }
             }
             const __m512 gc = _mm512_set1_ps(gam[C - 1]);
