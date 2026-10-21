@@ -535,6 +535,10 @@ void ggml_barrier(struct ggml_threadpool * tp);
 // in-process A/B (GGML_CPU_AB=<feature>): 0/1 on alternate decode-sized graph computes, see ggml-cpu.c
 int ggml_cpu_ab_pick(const char * feature, int dflt);
 
+// AMX sibling fusion (adjacent MUL_MATs / MUL_MAT_IDs sharing src1, and ids), see amx/mmq.cpp
+int  ggml_cpu_amx_siblings_ok(struct ggml_tensor * const * dsts, int nw);
+void ggml_cpu_amx_siblings(const struct ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw);
+
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 
