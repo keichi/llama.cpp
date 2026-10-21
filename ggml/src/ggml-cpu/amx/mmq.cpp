@@ -2928,14 +2928,36 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
             }
             return;
         }
+        // GGML_AMX_BF16_PACKA=1: copy each 32-row block of A into [kb][32 rows][32] (one 1 KiB tile contiguous)
+        // before the tiles read it, instead of 16 rows K*2 bytes apart per tile load
+        static const int packa_env = getenv("GGML_AMX_BF16_PACKA") ? atoi(getenv("GGML_AMX_BF16_PACKA")) : 0;
+        thread_local std::vector<ggml_bf16_t> Apk;
+        const bool packa = ggml_cpu_ab_pick("bf16packa", packa_env) != 0;
+        if (packa && Apk.size() < (size_t) 32 * K) Apk.resize((size_t) 32 * K);
         for (int mb = 0; mb < MB; ++mb) {
             const int r = mb * 32;
+            const ggml_bf16_t * Ab = A + (size_t) r * K;
+            int lda = K;
+            if (packa) {
+                for (int rr = 0; rr < 32; ++rr) {
+                    const ggml_bf16_t * src = A + (size_t) (r + rr) * K;
+                    for (int kb = 0; kb < KB; ++kb) {
+                        _mm512_store_si512((__m512i *) (Apk.data() + ((size_t) kb * 32 + rr) * 32), _mm512_loadu_si512((const __m512i *) (src + kb * 32)));
+                    }
+                }
+                Ab = Apk.data();
+            }
             for (int si = 0; si < ns; ++si) {
                 const ggml_bf16_t * B = Bm.data() + (size_t) si * 2 * KB * 512;
                 _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
                 for (int kb = 0; kb < KB; ++kb) {
-                    _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
-                    _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
+                    if (packa) {
+                        _tile_loadd(2, Ab + (size_t) kb * 1024, 64);
+                        _tile_loadd(3, Ab + (size_t) kb * 1024 + 512, 64);
+                    } else {
+                        _tile_loadd(2, Ab + kb * 32, lda * sizeof(ggml_bf16_t));
+                        _tile_loadd(3, Ab + (size_t) 16 * lda + kb * 32, lda * sizeof(ggml_bf16_t));
+                    }
                     _tile_loadd(0, B + (size_t) kb * 512, 64);
                     _tile_loadd(1, B + ((size_t) KB + kb) * 512, 64);
                     _tile_dpbf16ps(4, 2, 0);
