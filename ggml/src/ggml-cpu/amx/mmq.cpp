@@ -2596,7 +2596,7 @@ __attribute__((target("cldemote"))) static inline void amx_demote(const void * p
     static const int env = getenv("GGML_AMX_DEMOTE") ? atoi(getenv("GGML_AMX_DEMOTE")) : 1;
     if (!ggml_cpu_ab_pick("demote", env)) return;
     const char * c = (const char *) ((uintptr_t) p & ~(uintptr_t) 63), * e = (const char *) p + bytes;
-    for (; c < e; c += 64) _cldemote(c);
+    for (; c < e; c += 64) _cldemote((void *) c);
 }
 
 // work-buffer ring shared by the prefill matmul paths: each call puts its data right after the previous call's.
