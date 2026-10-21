@@ -89,6 +89,7 @@ uint64_t ggml_graph_next_uid(void) {
 #include <sys/wait.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
+#include <sys/mman.h>
 #endif
 
 #if defined(__ANDROID__)
@@ -374,6 +375,16 @@ void * ggml_aligned_malloc(size_t size) {
         default:
             result = EFAULT;
             break;
+    }
+  #elif defined(__linux__)
+    // large buffers (model weights): 2 MiB aligned and MADV_HUGEPAGE, so THP with defrag=madvise backs them with huge pages
+    // (fewer TLB misses, prefetchers not stopped at 4 KiB boundaries); GGML_HUGEPAGE=0 disables
+    static int hugepage = -1;
+    if (hugepage < 0) { const char * e = getenv("GGML_HUGEPAGE"); hugepage = e ? atoi(e) : 1; }
+    const size_t huge = 2u << 20;
+    int result = posix_memalign(&aligned_memory, hugepage && size >= huge ? huge : alignment, size);
+    if (result == 0 && hugepage && size >= huge) {
+        madvise(aligned_memory, size, MADV_HUGEPAGE);
     }
   #else
     int result = posix_memalign(&aligned_memory, alignment, size);
