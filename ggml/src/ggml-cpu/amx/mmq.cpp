@@ -1375,24 +1375,10 @@ void convert_B_packed_format(void * RESTRICT packed_B, const TB * RESTRICT B, in
 template <typename TA, typename TB, typename TC, int BLOCK_M, int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni {};
 
-// software prefetch for the M=1 / small-M VNNI kernels: each column tile is a separate stream over K,
-// short (KB blocks) and restarted per work item, so hardware prefetchers barely ramp up.
-// GGML_AMX_PF = blocks ahead (0 = off)
-static int amx_pf_dist() {
-    static const int d = getenv("GGML_AMX_PF") ? atoi(getenv("GGML_AMX_PF")) : 0;
-    return d;
-}
-static inline void amx_prefetch(const char * p, int bytes) {
-    for (int o = 0; o < bytes; o += 64) {
-        _mm_prefetch(p + o, _MM_HINT_T0);
-    }
-}
-
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLOCK_K> {
     static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc, int kb0 = 0, int kb1 = -1) {
 
-        const int pf = amx_pf_dist();
         constexpr int COLS = BLOCK_N / 16;
         const int TILE_SIZE = TILE_N * sizeof(block_q4_0);
 
@@ -1435,7 +1421,6 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLO
             // load b
             __m512i vsum = _mm512_setzero_si512();
             const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
-            if (pf) amx_prefetch(b_ptr + pf * TILE_SIZE, TILE_SIZE);
             for (int k = 0; k < 8; k += 2) {
                 __m512i bytes = _mm512_loadu_si512((const __m512i *)(b_ptr + k * 32));
                 __m512i vb0 = _mm512_and_si512(bytes, lowMask);
@@ -1531,7 +1516,6 @@ template <int BLOCK_M, int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni<block_q8_0, block_q8_0, float, BLOCK_M, BLOCK_N, BLOCK_K> {
     static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc, int kb0 = 0, int kb1 = -1) {
 
-        const int pf = amx_pf_dist();
         constexpr int COLS = BLOCK_N / 16;
         const int TILE_SIZE = TILE_N * sizeof(block_q8_0) + TILE_N * sizeof(int32_t);
 
@@ -1570,7 +1554,6 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q8_0, float, BLOCK_M, BLOCK_N, BLO
 
             // load b
             const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
-            if (pf) amx_prefetch(b_ptr + pf * TILE_SIZE, TILE_SIZE);
             for (int k = 0; k < 8; ++k) {
                 vb[k] = _mm512_loadu_si512((const __m512i *)(b_ptr + k * 64));
             }
@@ -2019,7 +2002,6 @@ template <int MR, int COLS>
 static void tinygemm_kernel_vnni_q8_0_mrows(int KB, int kb0, int kb1, const block_q8_0 * RESTRICT A,
                                            const char * RESTRICT B, float * RESTRICT C, int ldc) {
     const int TILE_SIZE = TILE_N * sizeof(block_q8_0) + TILE_N * sizeof(int32_t);
-    const int pf = amx_pf_dist();
     const __m512i off = _mm512_set1_epi8(static_cast<char>(0x80));
     __m512 vc[MR][COLS];
     for (int m = 0; m < MR; ++m) {
@@ -2034,7 +2016,6 @@ static void tinygemm_kernel_vnni_q8_0_mrows(int KB, int kb0, int kb1, const bloc
         }
         for (int c = 0; c < COLS; ++c) {
             const char * b_ptr = B + PACKED_INDEX(c, i, KB, TILE_SIZE);
-            if (pf) amx_prefetch(b_ptr + pf * TILE_SIZE, TILE_SIZE);
             __m512i vsum[MR];
             for (int m = 0; m < MR; ++m) {
                 vsum[m] = _mm512_setzero_si512();
@@ -2418,8 +2399,6 @@ static amx_mmid_layout amx_mmid_get_layout(const struct ggml_tensor * dst, size_
     L.qa     = 0;
     L.c      = GGML_PAD(L.qa     + R * row_size_A,       64);
     L.counts = GGML_PAD(L.c      + R * N * sizeof(float), 64);
-    // the bf16 prefill path (amx_mmid_bf16) keeps its bf16 rows (+32 padding rows) at offset 0
-    L.counts = std::max(L.counts, (size_t) GGML_PAD((R + 32) * (size_t) dst->src[0]->ne[0] * sizeof(ggml_bf16_t), 64));
     L.offs   = GGML_PAD(L.counts + E * sizeof(int32_t),   64);
     L.rows   = GGML_PAD(L.offs   + (E + 1) * sizeof(int32_t), 64);
     L.items  = GGML_PAD(L.rows   + R * sizeof(int32_t),   64);
@@ -2457,80 +2436,14 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
         const size_t row_size_A = K / blck_size * sizeof(vec_dot_type);
         desired_wsize = n_batch * M * row_size_A;
         if (M > 1 && n_batch == 1) {
-            // bf16 prefill path (amx_mm_bf16): A converted to bf16, rows padded to 32; few 32-col strips also
-            // split K, with partial sums for up to 256 / strips slices
-            const int64_t Mp = GGML_PAD(M, 32), nbc = dst->ne[0] / 32;
-            size_t need = (size_t) Mp * K * sizeof(ggml_bf16_t);
-            // 2D-blocked path (amx_mm_bf16_2d): the whole weight dequantized to bf16 next to A
-            need = std::max(need, GGML_PAD(need, 64) + (size_t) dst->ne[0] * K * sizeof(ggml_bf16_t));
-            if (nbc > 0 && nbc < 64) {
-                const int64_t ks = std::max<int64_t>(1, std::min<int64_t>(K / 32 / 4, 256 / nbc));
-                need = GGML_PAD(need, 64) + (size_t) ks * Mp * dst->ne[0] * sizeof(float);
-            }
-            // room for a ring of A buffers (GGML_AMX_BF16_PINGPONG=2)
-            need = std::max(need, 3 * GGML_PAD((size_t) Mp * K * sizeof(ggml_bf16_t), 4096));
-            desired_wsize = std::max(desired_wsize, need);
-        }
-        if (M == 1 && n_batch == 1) {
-            // split-K partial sums of the barrier-free M=1 path (amx_mm1_nb): at most KB/8 slices
-            desired_wsize = GGML_PAD(desired_wsize, 64) + (size_t) std::max(1, (int) (K / blck_size / 8)) * dst->ne[0] * sizeof(float);
+            // bf16 prefill path (amx_mm_bf16): A converted to bf16, rows padded to 32, with room for a ring of
+            // A buffers (amx_ring_get)
+            const int64_t Mp = GGML_PAD(M, 32);
+            desired_wsize = std::max(desired_wsize, 3 * GGML_PAD((size_t) Mp * K * sizeof(ggml_bf16_t), 4096));
         }
     });
 
     return desired_wsize;
-}
-
-// M=1 dense matmul with split-K but no barrier inside: every thread quantizes the input row itself; each output
-// block has a counter, and the thread that adds the last K slice reduces the partial sums (stream-K style fixup).
-// Same slices, kernels and reduction order as the default path, so the result is bit for bit the same.
-// GGML_AMX_MM_NB=1 enables (A/B: mm_nb); only with GGML_AMX_SPLITK=0.
-static std::atomic<int> amx_nb_cnt[8192];
-static bool amx_mm1_nb(const ggml_compute_params * params, struct ggml_tensor * dst) {
-    const struct ggml_tensor * src0 = dst->src[0];
-    const struct ggml_tensor * src1 = dst->src[1];
-    const enum ggml_type TYPE = src0->type;
-    const int K = src0->ne[0], N = dst->ne[0];
-    constexpr int BN = 64;
-    if (!qtype_has_amx_kernels(TYPE) || N % BN != 0 || N / BN > 8192 || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
-        return false;
-    }
-    GGML_DISPATCH_QTYPES(TYPE, [&] {
-        const int KB = K / blck_size;
-        const int TILE_SIZE = get_tile_size<type>();
-        const int row_size_A = KB * sizeof(vec_dot_type);
-        const int NB = N / BN;
-        const int KS = NB < params->nth ? std::max(1, std::min(params->nth / NB, KB / 8)) : 1;
-        float * partial = (float *) ((char *) params->wdata + GGML_PAD((size_t) row_size_A, 64));
-        GGML_ASSERT(KS == 1 || params->wsize >= GGML_PAD((size_t) row_size_A, 64) + (size_t) KS * N * sizeof(float));
-
-        int ib, ie;
-        balance211(NB * KS, params->nth, params->ith, ib, ie);
-        if (ib >= ie) return;
-        thread_local std::vector<char> qa_l;
-        if (qa_l.size() < (size_t) row_size_A) qa_l.resize(row_size_A);
-        from_float<vec_dot_type>((const float *) src1->data, qa_l.data(), K);
-
-        for (int i = ib; i < ie; ++i) {
-            const int ks = i % KS, nb = i / KS;
-            const int kb0 = (int) ((int64_t) ks * KB / KS), kb1 = (int) ((int64_t) (ks + 1) * KB / KS);
-            float * out = KS > 1 ? partial + (size_t) ks * N + nb * BN : (float *) dst->data + nb * BN;
-            tinygemm_kernel_vnni<vec_dot_type, type, float, 1, BN, blck_size>::apply(KB, qa_l.data(),
-                (const char *) src0->data + PACKED_INDEX(nb * (BN / TILE_N), 0, KB, TILE_SIZE), out, N, kb0, kb1);
-            if (KS > 1 && amx_nb_cnt[nb].fetch_add(1, std::memory_order_acq_rel) == KS - 1) {
-                float * y = (float *) dst->data + nb * BN;
-                for (int n = 0; n < BN; ++n) {
-                    float acc = 0.0f;
-                    for (int k = 0; k < KS; ++k) {
-                        acc += partial[(size_t) k * N + nb * BN + n];
-                    }
-                    y[n] = acc;
-                }
-                // reused by the next matmul only after this node's barrier
-                amx_nb_cnt[nb].store(0, std::memory_order_relaxed);
-            }
-        }
-    });
-    return true;
 }
 
 // NB: mixed dtype gemm with Advanced Matrix Extensions (Intel AMX)
@@ -2584,21 +2497,6 @@ static inline void amx_dequant_q8_0_tile_bf16(ggml_bf16_t * RESTRICT out, const 
     }
 }
 
-// prefill dense on AMX-BF16 with GEMM-style blocking: (1) all threads dequantize the whole weight once into a shared
-// bf16 buffer ([strip][2 tiles][KB][512]); (2) the output is split into an RG x CG grid of row x column blocks, one
-// per thread, and K is processed in chunks of 8 blocks (256), so the thread's A rows, B strips and C partial sums for a
-// chunk all stay in L2 and A and B are each read once. Used for M >= 32 when the weight fits GGML_AMX_BF16_2D_MB
-// (default 192) MiB. GGML_AMX_BF16_2D=0 disables (A/B: bf16_2d)
-// CLDEMOTE the lines of a just written buffer from this core's L2 to the shared L3: the matmul then reads A rows
-// written by other threads from L3 instead of snooping them out of the writers' L2 (router A: 3-4 GB/s per thread).
-// GGML_AMX_DEMOTE=0 disables (A/B: demote)
-__attribute__((target("cldemote"))) static inline void amx_demote(const void * p, size_t bytes) {
-    static const int env = getenv("GGML_AMX_DEMOTE") ? atoi(getenv("GGML_AMX_DEMOTE")) : 1;
-    if (!ggml_cpu_ab_pick("demote", env)) return;
-    const char * c = (const char *) ((uintptr_t) p & ~(uintptr_t) 63), * e = (const char *) p + bytes;
-    for (; c < e; c += 64) _cldemote((void *) c);
-}
-
 // work-buffer ring shared by the prefill matmul paths: each call puts its data right after the previous call's.
 // Writing where the previous matmul's A was is slow: every thread read it, so every core holds a copy that the
 // write must invalidate first (bf16 A conversion of hc_ffn_down after ssm_out 2.6 ms, in a fresh place 0.12 ms).
@@ -2616,90 +2514,6 @@ static inline void amx_ring_commit(const ggml_compute_params * params, size_t of
     if (params->ith == 0) amx_ring_pos.store(off + GGML_PAD(need, 4096), std::memory_order_relaxed);
 }
 
-static bool amx_mm_bf16_2d(const ggml_compute_params * params, struct ggml_tensor * dst, const ggml_bf16_t * A, int Mp) {
-    const struct ggml_tensor * src0 = dst->src[0];
-    const int M = dst->ne[1], N = dst->ne[0], K = src0->ne[0];
-    const int ldc = dst->nb[1] / sizeof(float);
-    const int KB = K / QK8_0, NBc = N / 32, MB = Mp / 32;
-    const int TILE_SIZE = get_tile_size<block_q8_0>();
-    const size_t a_bytes = GGML_PAD((size_t) Mp * K * sizeof(ggml_bf16_t), 64);
-    if (params->wsize < a_bytes + (size_t) N * K * sizeof(ggml_bf16_t)) return false;
-    ggml_bf16_t * Bsh = (ggml_bf16_t *) ((char *) params->wdata + a_bytes);
-    const size_t strip_elems = (size_t) 2 * KB * 512;
-
-    // (1) dequantize all strips
-    {
-        int ib, ie;
-        balance211(NBc * 2 * KB, params->nth, params->ith, ib, ie);
-        for (int i = ib; i < ie; ++i) {
-            const int cb = i / (2 * KB), t = (i / KB) % 2, kb = i % KB;
-            amx_dequant_q8_0_tile_bf16(Bsh + cb * strip_elems + ((size_t) t * KB + kb) * 512,
-                (const char *) src0->data + PACKED_INDEX(cb * 2 + t, kb, KB, TILE_SIZE));
-        }
-    }
-    ggml_barrier(params->threadpool);
-
-    // (2) thread grid: RG row groups x CG column groups, minimizing the bytes of A rows + B strips per thread
-    const int nth = params->nth;
-    int RG = 1, CG = nth;
-    {
-        double best = 1e30;
-        for (int rg = 1; rg <= nth; ++rg) {
-            if (nth % rg) continue;
-            const int cg = nth / rg;
-            if (rg > MB || cg > NBc) continue;
-            const double cost = (double) div_up(MB, rg) + (double) div_up(NBc, cg);
-            if (cost < best) { best = cost; RG = rg; CG = cg; }
-        }
-        if (RG * CG > nth || RG > MB || CG > NBc) { RG = std::min(MB, nth); CG = std::max(1, std::min(NBc, nth / RG)); }
-    }
-    const int ith = params->ith;
-    if (ith >= RG * CG) return true;
-    const int rg = ith / CG, cg = ith % CG;
-    const int mb0 = (int) ((int64_t) rg * MB / RG), mb1 = (int) ((int64_t) (rg + 1) * MB / RG);
-    const int cb0 = (int) ((int64_t) cg * NBc / CG), cb1 = (int) ((int64_t) (cg + 1) * NBc / CG);
-    const int nr = (mb1 - mb0) * 32, nc = (cb1 - cb0) * 32;
-    if (nr == 0 || nc == 0) return true;
-
-    amx_tile_config_bf16();
-    thread_local std::vector<float> Cb;  // [nr][nc] partial sums
-    if (Cb.size() < (size_t) nr * nc) Cb.resize((size_t) nr * nc);
-    memset(Cb.data(), 0, (size_t) nr * nc * sizeof(float));
-    constexpr int KC = 8;
-    for (int kc = 0; kc < KB; kc += KC) {
-        const int kce = std::min(KB, kc + KC);
-        for (int mb = mb0; mb < mb1; ++mb) {
-            const int r = mb * 32;
-            for (int cb = cb0; cb < cb1; ++cb) {
-                float * Cp = Cb.data() + (size_t) (r - mb0 * 32) * nc + (cb - cb0) * 32;
-                const ggml_bf16_t * B = Bsh + cb * strip_elems;
-                _tile_loadd(4, Cp, nc * sizeof(float));
-                _tile_loadd(5, Cp + 16 * nc, nc * sizeof(float));
-                _tile_loadd(6, Cp + 16, nc * sizeof(float));
-                _tile_loadd(7, Cp + 16 * nc + 16, nc * sizeof(float));
-                for (int kb = kc; kb < kce; ++kb) {
-                    _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
-                    _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
-                    _tile_loadd(0, B + (size_t) kb * 512, 64);
-                    _tile_loadd(1, B + ((size_t) KB + kb) * 512, 64);
-                    _tile_dpbf16ps(4, 2, 0);
-                    _tile_dpbf16ps(5, 3, 0);
-                    _tile_dpbf16ps(6, 2, 1);
-                    _tile_dpbf16ps(7, 3, 1);
-                }
-                _tile_stored(4, Cp, nc * sizeof(float));
-                _tile_stored(5, Cp + 16 * nc, nc * sizeof(float));
-                _tile_stored(6, Cp + 16, nc * sizeof(float));
-                _tile_stored(7, Cp + 16 * nc + 16, nc * sizeof(float));
-            }
-        }
-    }
-    for (int rr = 0; rr < nr && mb0 * 32 + rr < M; ++rr) {
-        memcpy((float *) dst->data + (size_t) (mb0 * 32 + rr) * ldc + cb0 * 32, Cb.data() + (size_t) rr * nc, (size_t) nc * sizeof(float));
-    }
-    return true;
-}
-
 static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor * dst) {
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -2710,21 +2524,14 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     const int Mp = GGML_PAD(M, 32);
     ggml_bf16_t * A = (ggml_bf16_t *) params->wdata;
     GGML_ASSERT(params->wsize >= (size_t) Mp * K * sizeof(ggml_bf16_t));
-    // A in one of two regions, alternating per call: writing A where the previous matmul's A was (read by every
-    // thread, so cached in every core) has to invalidate all those copies first (hc_ffn_down after ssm_out:
-    // conversion 2.6 ms vs 0.3 ms). GGML_AMX_BF16_PINGPONG=0 disables (A/B: bf16pp)
-    // GGML_AMX_BF16_PINGPONG=2 (default): ring over the whole work buffer, each A right after the previous one
-    static std::atomic<int> a_region{0};
-    static const int pp_env = getenv("GGML_AMX_BF16_PINGPONG") ? atoi(getenv("GGML_AMX_BF16_PINGPONG")) : 2;
+    // A in the work-buffer ring, right after the previous call's: writing A where the previous matmul's A was (read
+    // by every thread, so cached in every core) has to invalidate all those copies first (hc_ffn_down after ssm_out:
+    // conversion 2.6 ms vs 0.12 ms). GGML_AMX_BF16_PINGPONG=0 disables (A/B: bf16pp)
+    static const int pp_env = getenv("GGML_AMX_BF16_PINGPONG") ? atoi(getenv("GGML_AMX_BF16_PINGPONG")) : 1;
     const size_t a_off = GGML_PAD((size_t) Mp * K * sizeof(ggml_bf16_t), 4096);
-    const int region = a_region.load(std::memory_order_relaxed);
     const size_t ring_off = amx_ring_get(params, a_off);
-    const int pp_mode = ggml_cpu_ab_pick("bf16pp", pp_env) ? pp_env : 0;
-    const bool pingpong = pp_mode && params->wsize >= 2 * a_off &&
-        !(getenv("GGML_AMX_BF16_2D") && atoi(getenv("GGML_AMX_BF16_2D"))) &&
-        !(getenv("GGML_AMX_BF16_SPLITK") && atoi(getenv("GGML_AMX_BF16_SPLITK")));  // both keep data right after region 0
-    if (pingpong && pp_mode == 1 && region) A = (ggml_bf16_t *) ((char *) params->wdata + a_off);
-    if (pingpong && pp_mode >= 2) A = (ggml_bf16_t *) ((char *) params->wdata + ring_off);
+    const bool ring = ggml_cpu_ab_pick("bf16pp", pp_env) && params->wsize >= 2 * a_off;
+    if (ring) A = (ggml_bf16_t *) ((char *) params->wdata + ring_off);
     // GGML_AMX_BF16_DBG: bit 0 scalar dequant, bit 1 scalar product instead of tiles
     static const int dbg = getenv("GGML_AMX_BF16_DBG") ? atoi(getenv("GGML_AMX_BF16_DBG")) : 0;
     // GGML_AMX_BF16_TIME=1: thread 0 / last thread print A conversion, barrier wait and the rest (us) per call
@@ -2775,10 +2582,7 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     }
 #endif
 
-    // A -> bf16 (padding rows zero). GGML_AMX_BF16_NT=1: non-temporal stores (A was just read by every thread in the
-    // previous matmul, so normal stores must first invalidate those copies; A/B: bf16nt)
-    static const int nt_env = getenv("GGML_AMX_BF16_NT") ? atoi(getenv("GGML_AMX_BF16_NT")) : 0;
-    const bool nt = ggml_cpu_ab_pick("bf16nt", nt_env) && K % 32 == 0 && ((uintptr_t) A % 64) == 0;
+    // A -> bf16 (padding rows zero)
     {
         int rb, re;
         balance211(Mp, params->nth, params->ith, rb, re);
@@ -2787,97 +2591,18 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
             if (r >= M) { memset(a, 0, K * sizeof(ggml_bf16_t)); continue; }
             const float * x = (const float *) ((const char *) src1->data + r * src1->nb[1]);
             int k = 0;
-            if (nt) {
-                for (; k + 32 <= K; k += 32) {
-                    _mm512_stream_si512((__m512i *) (a + k), (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(x + k + 16), _mm512_loadu_ps(x + k)));
-                }
-            }
             for (; k + 32 <= K; k += 32) {
                 _mm512_storeu_si512((__m512i *) (a + k), (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(x + k + 16), _mm512_loadu_ps(x + k)));
             }
             for (; k < K; ++k) a[k] = GGML_FP32_TO_BF16(x[k]);
-            amx_demote(a, (size_t) K * sizeof(ggml_bf16_t));
         }
-        if (nt) _mm_sfence();
     }
     if (pt.on) { pt.t1 = ggml_time_us(); pt.flt1 = phase_timer::minflt(); }
     ggml_barrier(params->threadpool);
-    // every thread has read a_region by now
-    if (pingpong && params->ith == 0) {
-        a_region.store(region ^ 1, std::memory_order_relaxed);
-        if (pp_mode >= 2) amx_ring_commit(params, ring_off, a_off);
-    }
+    if (ring) amx_ring_commit(params, ring_off, a_off);
     if (pt.on) pt.t2 = ggml_time_us();
 
-    {
-        static const int env_2d = getenv("GGML_AMX_BF16_2D") ? atoi(getenv("GGML_AMX_BF16_2D")) : 0;  // measured slower (qkv 0.89 -> 1.22 ms)
-        static const long max_mb = getenv("GGML_AMX_BF16_2D_MB") ? atol(getenv("GGML_AMX_BF16_2D_MB")) : 192;
-        if (ggml_cpu_ab_pick("bf16_2d", env_2d) && (long) ((size_t) N * K * 2 >> 20) <= max_mb && amx_mm_bf16_2d(params, dst, A, Mp)) {
-            return;
-        }
-    }
-
     const int NBc = N / 32, MB = Mp / 32;
-
-    // few strips (qwen4exp hc down: K 10240 -> 320 cols = 10 strips): split K so that each slice of a strip is
-    // dequantized once, instead of row chunks that dequantize the whole strip again each; partial sums are reduced
-    // after a barrier. GGML_AMX_BF16_SPLITK=0 disables
-    // measured slower (hc_ffn_down 188 -> 254 ms per 4 batches): off by default
-    static const int splitk_env = getenv("GGML_AMX_BF16_SPLITK") ? atoi(getenv("GGML_AMX_BF16_SPLITK")) : 0;
-    if (splitk_env && NBc < 64 && 2 * NBc < params->nth) {
-        const int KS = std::max(1, std::min(std::min(KB / 4, 256 / NBc), params->nth / NBc));
-        float * P = (float *) ((char *) params->wdata + GGML_PAD((size_t) Mp * K * sizeof(ggml_bf16_t), 64));
-        GGML_ASSERT(params->wsize >= GGML_PAD((size_t) Mp * K * sizeof(ggml_bf16_t), 64) + (size_t) KS * Mp * N * sizeof(float));
-        int ib, ie;
-        balance211(NBc * KS, params->nth, params->ith, ib, ie);
-        if (ib < ie) {
-            amx_tile_config_bf16();
-            thread_local std::vector<ggml_bf16_t> Bs;
-            if (Bs.size() < (size_t) 2 * KB * 512) Bs.resize((size_t) 2 * KB * 512);
-            for (int i = ib; i < ie; ++i) {
-                const int cb = i / KS, ks = i % KS;
-                const int kb0 = (int) ((int64_t) ks * KB / KS), kb1 = (int) ((int64_t) (ks + 1) * KB / KS), nkb = kb1 - kb0;
-                for (int t = 0; t < 2; ++t) {
-                    for (int kb = kb0; kb < kb1; ++kb) {
-                        amx_dequant_q8_0_tile_bf16(Bs.data() + ((size_t) t * nkb + (kb - kb0)) * 512,
-                            (const char *) src0->data + PACKED_INDEX(cb * 2 + t, kb, KB, TILE_SIZE));
-                    }
-                }
-                float * Pk = P + (size_t) ks * Mp * N + cb * 32;
-                for (int mb = 0; mb < MB; ++mb) {
-                    const int r = mb * 32;
-                    _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
-                    for (int kb = kb0; kb < kb1; ++kb) {
-                        _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
-                        _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
-                        _tile_loadd(0, Bs.data() + (size_t) (kb - kb0) * 512, 64);
-                        _tile_loadd(1, Bs.data() + ((size_t) nkb + (kb - kb0)) * 512, 64);
-                        _tile_dpbf16ps(4, 2, 0);
-                        _tile_dpbf16ps(5, 3, 0);
-                        _tile_dpbf16ps(6, 2, 1);
-                        _tile_dpbf16ps(7, 3, 1);
-                    }
-                    _tile_stored(4, Pk + (size_t) r * N, N * sizeof(float));
-                    _tile_stored(5, Pk + (size_t) (r + 16) * N, N * sizeof(float));
-                    _tile_stored(6, Pk + (size_t) r * N + 16, N * sizeof(float));
-                    _tile_stored(7, Pk + (size_t) (r + 16) * N + 16, N * sizeof(float));
-                }
-            }
-        }
-        ggml_barrier(params->threadpool);
-        // reduce the KS slices in order (deterministic)
-        int rb, re;
-        balance211(M, params->nth, params->ith, rb, re);
-        for (int m = rb; m < re; ++m) {
-            float * y = (float *) dst->data + (size_t) m * ldc;
-            for (int n = 0; n < N; n += 16) {
-                __m512 acc = _mm512_loadu_ps(P + (size_t) m * N + n);
-                for (int k = 1; k < KS; ++k) acc = _mm512_add_ps(acc, _mm512_loadu_ps(P + ((size_t) k * Mp + m) * N + n));
-                _mm512_storeu_ps(y + n, acc);
-            }
-        }
-        return;
-    }
 
     // balanced: items = (strip, 32-row block) in strip-major order, an equal contiguous range per thread (whole
     // strips per thread left 3 strips on some threads and 2 on others for attn_qkv: 320 strips, 128 threads).
@@ -2962,75 +2687,14 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
                 }
             }
         }
-        // GGML_AMX_BF16_KC = k blocks (of 32) per chunk: A's 32 x 32*KC chunk is reused from L1 across the thread's
-        // strips, partial sums kept in a per-thread buffer between chunks (0 = whole K per strip, as before)
-        static const int kc_env = getenv("GGML_AMX_BF16_KC") ? atoi(getenv("GGML_AMX_BF16_KC")) : 0;
-        if (kc_env > 0 && kc_env < KB) {
-            alignas(64) float cacc[8 * 32 * 32];
-            for (int mb = 0; mb < MB; ++mb) {
-                const int r = mb * 32;
-                for (int kc = 0; kc < KB; kc += kc_env) {
-                    const int kce = std::min(KB, kc + kc_env);
-                    for (int si = 0; si < ns; ++si) {
-                        const ggml_bf16_t * B = Bm.data() + (size_t) si * 2 * KB * 512;
-                        float * cp = cacc + si * 32 * 32;
-                        if (kc == 0) {
-                            _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
-                        } else {
-                            _tile_loadd(4, cp, 128); _tile_loadd(5, cp + 16 * 32, 128);
-                            _tile_loadd(6, cp + 16, 128); _tile_loadd(7, cp + 16 * 32 + 16, 128);
-                        }
-                        for (int kb = kc; kb < kce; ++kb) {
-                            _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
-                            _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
-                            _tile_loadd(0, B + (size_t) kb * 512, 64);
-                            _tile_loadd(1, B + ((size_t) KB + kb) * 512, 64);
-                            _tile_dpbf16ps(4, 2, 0);
-                            _tile_dpbf16ps(5, 3, 0);
-                            _tile_dpbf16ps(6, 2, 1);
-                            _tile_dpbf16ps(7, 3, 1);
-                        }
-                        _tile_stored(4, cp, 128); _tile_stored(5, cp + 16 * 32, 128);
-                        _tile_stored(6, cp + 16, 128); _tile_stored(7, cp + 16 * 32 + 16, 128);
-                    }
-                }
-                for (int si = 0; si < ns; ++si) {
-                    float * C = (float *) dst->data + (size_t) r * ldc + (ib + si) * 32;
-                    for (int rr = 0; rr < 32 && r + rr < M; ++rr) memcpy(C + (size_t) rr * ldc, cacc + si * 32 * 32 + rr * 32, 32 * sizeof(float));
-                }
-            }
-            return;
-        }
-        // GGML_AMX_BF16_PACKA=1: copy each 32-row block of A into [kb][32 rows][32] (one 1 KiB tile contiguous)
-        // before the tiles read it, instead of 16 rows K*2 bytes apart per tile load
-        static const int packa_env = getenv("GGML_AMX_BF16_PACKA") ? atoi(getenv("GGML_AMX_BF16_PACKA")) : 0;
-        thread_local std::vector<ggml_bf16_t> Apk;
-        const bool packa = ggml_cpu_ab_pick("bf16packa", packa_env) != 0;
-        if (packa && Apk.size() < (size_t) 32 * K) Apk.resize((size_t) 32 * K);
         for (int mb = 0; mb < MB; ++mb) {
             const int r = mb * 32;
-            const ggml_bf16_t * Ab = A + (size_t) r * K;
-            int lda = K;
-            if (packa) {
-                for (int rr = 0; rr < 32; ++rr) {
-                    const ggml_bf16_t * src = A + (size_t) (r + rr) * K;
-                    for (int kb = 0; kb < KB; ++kb) {
-                        _mm512_storeu_si512((__m512i *) (Apk.data() + ((size_t) kb * 32 + rr) * 32), _mm512_loadu_si512((const __m512i *) (src + kb * 32)));
-                    }
-                }
-                Ab = Apk.data();
-            }
             for (int si = 0; si < ns; ++si) {
                 const ggml_bf16_t * B = Bm.data() + (size_t) si * 2 * KB * 512;
                 _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
                 for (int kb = 0; kb < KB; ++kb) {
-                    if (packa) {
-                        _tile_loadd(2, Ab + (size_t) kb * 1024, 64);
-                        _tile_loadd(3, Ab + (size_t) kb * 1024 + 512, 64);
-                    } else {
-                        _tile_loadd(2, Ab + kb * 32, lda * sizeof(ggml_bf16_t));
-                        _tile_loadd(3, Ab + (size_t) 16 * lda + kb * 32, lda * sizeof(ggml_bf16_t));
-                    }
+                    _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
+                    _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
                     _tile_loadd(0, B + (size_t) kb * 512, 64);
                     _tile_loadd(1, B + ((size_t) KB + kb) * 512, 64);
                     _tile_dpbf16ps(4, 2, 0);
@@ -3137,13 +2801,8 @@ static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor 
 void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_tensor * dst) {
     static const int bf16_env   = getenv("GGML_AMX_BF16") ? atoi(getenv("GGML_AMX_BF16")) : 0;
     static const int bf16_min_m = getenv("GGML_AMX_BF16_MIN_M") ? atoi(getenv("GGML_AMX_BF16_MIN_M")) : 32;
-    // only when every thread gets whole 32-col strips: with fewer strips than threads the strip would be
-    // dequantized once per row chunk, and the int8 path is faster (ssm_out 6144 -> 2560: 0.74 vs 1.04 ms)
-    // default on: int8 for the narrow ones was not faster end to end (566 vs 571 t/s) and raised KLD 0.030 -> 0.036
-    static const int bf16_all = getenv("GGML_AMX_BF16_ALL") ? atoi(getenv("GGML_AMX_BF16_ALL")) : 1;
     if (dst->src[0]->type == GGML_TYPE_Q8_0 && dst->ne[1] >= bf16_min_m && dst->ne[2] == 1 && dst->ne[3] == 1 &&
         dst->src[1]->type == GGML_TYPE_F32 && dst->ne[0] % 32 == 0 &&
-        (bf16_all || dst->ne[0] / 32 >= params->nth || (getenv("GGML_AMX_BF16_2D") && atoi(getenv("GGML_AMX_BF16_2D")) != 0)) &&
         ggml_cpu_ab_pick("bf16", bf16_env)) {
         static const int grid_env = getenv("GGML_AMX_BF16_GRID") ? atoi(getenv("GGML_AMX_BF16_GRID")) : 1;
         // the grid only (the multi path's 1D split is the same as amx_mm_bf16's, which also handles huge N)
@@ -3153,17 +2812,6 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
         } else {
             amx_mm_bf16(params, dst);
         }
-        return;
-    }
-    static const int mm_nb_env = getenv("GGML_AMX_MM_NB") ? atoi(getenv("GGML_AMX_MM_NB")) : 0;
-    static const int splitk_env = getenv("GGML_AMX_SPLITK") ? atoi(getenv("GGML_AMX_SPLITK")) : 4;
-    if (dst->ne[1] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1 && splitk_env == 0 && ggml_cpu_ab_pick("mm_nb", mm_nb_env) && amx_mm1_nb(params, dst)) {
-        return;
-    }
-    // M=1 without internal barriers (per-thread input quantization, no split-K): GGML_AMX_MM_FAST=1 (A/B: mm_fast)
-    static const int mm_fast_env = getenv("GGML_AMX_MM_FAST") ? atoi(getenv("GGML_AMX_MM_FAST")) : 0;
-    if (dst->ne[1] == 1 && ggml_cpu_ab_pick("mm_fast", mm_fast_env) && amx_mm1_fast_ok(&dst, 1)) {
-        amx_mm1_fast(params, &dst, 1);
         return;
     }
     struct ggml_tensor * src0 = dst->src[0];
@@ -3677,7 +3325,6 @@ static void amx_mm_bf16_multi(const ggml_compute_params * params, struct ggml_te
             for (int k = 0; k < K; k += 32) {
                 _mm512_storeu_si512((__m512i *) (a + k), (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(x + k + 16), _mm512_loadu_ps(x + k)));
             }
-            amx_demote(a, (size_t) K * sizeof(ggml_bf16_t));
         }
     }
     ggml_barrier(params->threadpool);
@@ -4031,130 +3678,7 @@ static bool amx_mmid_rows(const ggml_compute_params * params, struct ggml_tensor
     });
 }
 
-// MUL_MAT_ID prefill on AMX-BF16 (see amx_mm_bf16): rows grouped by expert and converted to bf16, one work item per
-// (expert, 32-column strip) dequantizes that strip of the expert once and runs all its rows; results go straight
-// to dst[:, slot, token] (no scatter pass). Q8_0 experts only.
-static void amx_mmid_bf16(const ggml_compute_params * params, struct ggml_tensor * dst) {
-    const struct ggml_tensor * src0 = dst->src[0];
-    const struct ggml_tensor * src1 = dst->src[1];
-    const struct ggml_tensor * ids  = dst->src[2];
-    const int K = src0->ne[0], N = src0->ne[1], E = src0->ne[2];
-    const int n_used = ids->ne[0], n_tok = ids->ne[1], R = n_used * n_tok;
-    const int KB = K / QK8_0;
-    const int TILE_SIZE = get_tile_size<block_q8_0>();
-    const size_t packed_size = (size_t) N * get_row_size<block_q8_0, QK8_0>(K);
-    const int NBc = N / 32;
-
-    const amx_mmid_layout L = amx_mmid_get_layout(dst, KB * sizeof(block_q8_0));
-    char * wdata = (char *) params->wdata;
-    ggml_bf16_t * A  = (ggml_bf16_t *) wdata;
-    int32_t * counts = (int32_t *) (wdata + L.counts);
-    int32_t * offs   = (int32_t *) (wdata + L.offs);
-    int32_t * rows   = (int32_t *) (wdata + L.rows);
-    int64_t * items  = (int64_t *) (wdata + L.items);
-    GGML_ASSERT(params->wsize >= L.total);
-
-    if (params->ith == 0) {
-        memset(counts, 0, E * sizeof(int32_t));
-        for (int t = 0; t < n_tok; ++t) {
-            const int32_t * id = (const int32_t *) ((const char *) ids->data + t * ids->nb[1]);
-            for (int s = 0; s < n_used; ++s) {
-                GGML_ASSERT(id[s] >= 0 && id[s] < E);
-                counts[id[s]]++;
-            }
-        }
-        offs[0] = 0;
-        items[0] = 0;
-        for (int e = 0; e < E; ++e) {
-            offs[e + 1]  = offs[e] + counts[e];
-            items[e + 1] = items[e] + (counts[e] ? NBc : 0);
-        }
-        std::vector<int32_t> cur(offs, offs + E);
-        for (int t = 0; t < n_tok; ++t) {
-            const int32_t * id = (const int32_t *) ((const char *) ids->data + t * ids->nb[1]);
-            for (int s = 0; s < n_used; ++s) {
-                rows[cur[id[s]]++] = t * n_used + s;
-            }
-        }
-    }
-    ggml_barrier(params->threadpool);
-
-    // rows in expert order -> bf16 (plus 32 zero rows so tile loads past an expert's last row stay in bounds)
-    {
-        int rb, re;
-        balance211(R + 32, params->nth, params->ith, rb, re);
-        for (int r = rb; r < re; ++r) {
-            ggml_bf16_t * a = A + (size_t) r * K;
-            if (r >= R) { memset(a, 0, K * sizeof(ggml_bf16_t)); continue; }
-            const int t = rows[r] / n_used, s = rows[r] % n_used;
-            const float * x = (const float *) ((const char *) src1->data + (s % src1->ne[1]) * src1->nb[1] + t * src1->nb[2]);
-            int k = 0;
-            for (; k + 32 <= K; k += 32) {
-                _mm512_storeu_si512((__m512i *) (a + k), (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(x + k + 16), _mm512_loadu_ps(x + k)));
-            }
-            for (; k < K; ++k) a[k] = GGML_FP32_TO_BF16(x[k]);
-        }
-    }
-    ggml_barrier(params->threadpool);
-
-    int ib, ie;
-    balance211((int) items[E], params->nth, params->ith, ib, ie);
-    if (ib >= ie) return;
-    amx_tile_config_bf16();
-    thread_local std::vector<ggml_bf16_t> Bt;
-    if (Bt.size() < (size_t) 2 * KB * 512) Bt.resize((size_t) 2 * KB * 512);
-    alignas(64) float ctmp[32 * 32];
-    int e = (int) (std::upper_bound(items, items + E + 1, (int64_t) ib) - items) - 1;
-    for (int i = ib; i < ie; ++i) {
-        while (items[e + 1] <= i) ++e;
-        const int cb = (int) (i - items[e]);
-        const char * W = (const char *) src0->data + e * packed_size;
-        for (int t = 0; t < 2; ++t) {
-            for (int kb = 0; kb < KB; ++kb) {
-                amx_dequant_q8_0_tile_bf16(Bt.data() + ((size_t) t * KB + kb) * 512, W + PACKED_INDEX(cb * 2 + t, kb, KB, TILE_SIZE));
-            }
-        }
-        for (int r = offs[e]; r < offs[e + 1]; r += 32) {
-            const int nr = std::min(32, offs[e + 1] - r);
-            _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
-            for (int kb = 0; kb < KB; ++kb) {
-                _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
-                _tile_loadd(0, Bt.data() + (size_t) kb * 512, 64);
-                _tile_loadd(1, Bt.data() + ((size_t) KB + kb) * 512, 64);
-                _tile_dpbf16ps(4, 2, 0);
-                _tile_dpbf16ps(6, 2, 1);
-                if (nr > 16) {
-                    _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
-                    _tile_dpbf16ps(5, 3, 0);
-                    _tile_dpbf16ps(7, 3, 1);
-                }
-            }
-            _tile_stored(4, ctmp, 32 * sizeof(float));
-            _tile_stored(6, ctmp + 16, 32 * sizeof(float));
-            if (nr > 16) {
-                _tile_stored(5, ctmp + 16 * 32, 32 * sizeof(float));
-                _tile_stored(7, ctmp + 16 * 32 + 16, 32 * sizeof(float));
-            }
-            for (int rr = 0; rr < nr; ++rr) {
-                const int t = rows[r + rr] / n_used, s = rows[r + rr] % n_used;
-                memcpy((float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]) + cb * 32, ctmp + rr * 32, 32 * sizeof(float));
-            }
-        }
-    }
-}
-
 void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml_tensor * dst) {
-    {
-        // experts get ~10 rows each at ubatch 512, too few to amortize the dequantization: off by default
-        // (measured +11% on pp512), GGML_AMX_BF16_MOE=1 enables
-        static const int bf16_env   = getenv("GGML_AMX_BF16_MOE") ? atoi(getenv("GGML_AMX_BF16_MOE")) : 0;
-        static const int bf16_min_t = getenv("GGML_AMX_BF16_MIN_M") ? atoi(getenv("GGML_AMX_BF16_MIN_M")) : 32;
-        if (dst->src[0]->type == GGML_TYPE_Q8_0 && dst->src[2]->ne[1] >= bf16_min_t && dst->src[1]->type == GGML_TYPE_F32 &&
-            dst->src[0]->ne[1] % 32 == 0 && ggml_cpu_ab_pick("bf16_moe", bf16_env)) {
-            amx_mmid_bf16(params, dst);
-            return;
-        }
-    }
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids  = dst->src[2];
@@ -4335,20 +3859,14 @@ static int amx_fa_env() {
     return e;
 }
 
-// precision of S = Q K^T: 0 = bf16 Q and K, 1 = Q as bf16 hi + lo (2 products), 2 = Q and K both split (3 products)
-static int amx_fa_split() {
-    static const int e = getenv("GGML_CPU_FA_AMX_SPLIT") ? atoi(getenv("GGML_CPU_FA_AMX_SPLIT")) : 0;
-    return e;
-}
-
 static size_t amx_fa_scratch(int64_t DK, int64_t DV) {
-    return GGML_PAD((size_t) 2 * 32 * DK * 2 + 32 * 32 * 4 + 32 * 32 * 2 + (size_t) 32 * DV * 4, 64);
+    return GGML_PAD((size_t) 32 * DK * 2 + 32 * 32 * 4 + 32 * 32 * 2 + (size_t) 32 * DV * 4, 64);
 }
 
 extern "C" size_t ggml_cpu_amx_fa_wsize(const struct ggml_tensor * dst, int nth) {
     if (!amx_fa_env() || !amx_fa_shape_ok(dst)) return 0;
     const int64_t DK = dst->src[1]->ne[0], DV = dst->src[2]->ne[0], NB = (dst->src[1]->ne[1] + 31) / 32;
-    return (size_t) dst->src[1]->ne[2] * NB * (2 * DK + DV) * 64 + (size_t) nth * amx_fa_scratch(DK, DV) + 64;
+    return (size_t) dst->src[1]->ne[2] * NB * (DK + DV) * 64 + (size_t) nth * amx_fa_scratch(DK, DV) + 64;
 }
 
 extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
@@ -4360,8 +3878,7 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
     float scale;
     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
 
-    const int split = amx_fa_split();
-    const size_t kblk = (size_t) DK * 32 * (split >= 2 ? 2 : 1), vblk = (size_t) DV * 32;  // bf16 elements per block (K hi [+ lo])
+    const size_t kblk = (size_t) DK * 32, vblk = (size_t) DV * 32;  // bf16 elements per block
     ggml_bf16_t * KV = (ggml_bf16_t *) GGML_PAD((uintptr_t) params->wdata, 64);
     char * scratch = (char *) (KV + (size_t) HK * NB * (kblk + vblk));
     auto kpk = [&](int64_t h, int64_t b) { return KV + ((size_t) h * NB + b) * (kblk + vblk); };
@@ -4382,22 +3899,14 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
                 const int64_t key = b * 32 + j;
                 const ggml_fp16_t * kr = key < NK ? (const ggml_fp16_t *) ((const char *) k->data + key * k->nb[1] + h * k->nb[2]) : nullptr;
                 for (int64_t sk = 0; sk < KS; ++sk) {
-                    __m512i w = _mm512_setzero_si512(), wl = _mm512_setzero_si512();
+                    __m512i w = _mm512_setzero_si512();
                     if (kr) {
                         const __m512 lo = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (kr + sk * 32)));
                         const __m512 hi = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (kr + sk * 32 + 16)));
-                        const __m512bh b = _mm512_cvtne2ps_pbh(hi, lo);
-                        w = (__m512i) b;
-                        if (split >= 2) {
-                            // residual: x - bf16(x), bf16 -> f32 is a 16-bit shift
-                            const __m512 blo = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(w)), 16));
-                            const __m512 bhi = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(w, 1)), 16));
-                            wl = (__m512i) _mm512_cvtne2ps_pbh(_mm512_sub_ps(hi, bhi), _mm512_sub_ps(lo, blo));
-                        }
+                        w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
                     }
                     int32_t * tile = (int32_t *) (Kp + ((size_t) sk * 2 + j / 16) * 512);
                     _mm512_i32scatter_epi32(tile + (j % 16), col_idx, w, 4);
-                    if (split >= 2) _mm512_i32scatter_epi32(tile + (size_t) DK * 16 + (j % 16), col_idx, wl, 4);
                 }
             }
             // V: key pair r, d tile u -> row r = interleave(V[2r][16u..], V[2r+1][16u..])
@@ -4418,8 +3927,7 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
 
     amx_tile_config_bf16();
     ggml_bf16_t * Qb = (ggml_bf16_t *) (scratch + (size_t) params->ith * amx_fa_scratch(DK, DV));
-    ggml_bf16_t * Ql = Qb + 32 * DK;  // residual of Q (split >= 1)
-    float * S = (float *) (Ql + 32 * DK);
+    float * S = (float *) (Qb + 32 * DK);
     ggml_bf16_t * P = (ggml_bf16_t *) (S + 32 * 32);
     float * O = (float *) (P + 32 * 32);
     float m[32], l[32];
@@ -4429,19 +3937,12 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
         const int64_t q0 = qt * 32, nq = std::min<int64_t>(32, N - q0);
         for (int r = 0; r < 32; ++r) {
             ggml_bf16_t * qb = Qb + (size_t) r * DK;
-            ggml_bf16_t * ql = Ql + (size_t) r * DK;
-            if (r >= nq) { memset(qb, 0, DK * 2); memset(ql, 0, DK * 2); continue; }
+            if (r >= nq) { memset(qb, 0, DK * 2); continue; }
             const float * qr = (const float *) ((const char *) q->data + (q0 + r) * q->nb[1] + hq * q->nb[2]);
             const __m512 sc = _mm512_set1_ps(scale);
             for (int64_t d = 0; d < DK; d += 32) {
                 const __m512 lo = _mm512_mul_ps(_mm512_loadu_ps(qr + d), sc), hi = _mm512_mul_ps(_mm512_loadu_ps(qr + d + 16), sc);
-                const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
-                _mm512_storeu_si512((__m512i *) (qb + d), w);
-                if (split >= 1) {
-                    const __m512 blo = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(w)), 16));
-                    const __m512 bhi = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(w, 1)), 16));
-                    _mm512_storeu_si512((__m512i *) (ql + d), (__m512i) _mm512_cvtne2ps_pbh(_mm512_sub_ps(hi, bhi), _mm512_sub_ps(lo, blo)));
-                }
+                _mm512_storeu_si512((__m512i *) (qb + d), (__m512i) _mm512_cvtne2ps_pbh(hi, lo));
             }
         }
         memset(O, 0, (size_t) 32 * DV * 4);
@@ -4473,24 +3974,6 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
                 _tile_dpbf16ps(5, 3, 0);
                 _tile_dpbf16ps(6, 2, 1);
                 _tile_dpbf16ps(7, 3, 1);
-                if (split >= 2) {  // Q hi x K lo
-                    _tile_loadd(0, Kp + (size_t) DK * 32 + (sk * 2 + 0) * 512, 64);
-                    _tile_loadd(1, Kp + (size_t) DK * 32 + (sk * 2 + 1) * 512, 64);
-                    _tile_dpbf16ps(4, 2, 0);
-                    _tile_dpbf16ps(5, 3, 0);
-                    _tile_dpbf16ps(6, 2, 1);
-                    _tile_dpbf16ps(7, 3, 1);
-                    _tile_loadd(0, Kp + (sk * 2 + 0) * 512, 64);
-                    _tile_loadd(1, Kp + (sk * 2 + 1) * 512, 64);
-                }
-                if (split >= 1) {  // Q lo x K hi
-                    _tile_loadd(2, Ql + sk * 32, DK * 2);
-                    _tile_loadd(3, Ql + 16 * DK + sk * 32, DK * 2);
-                    _tile_dpbf16ps(4, 2, 0);
-                    _tile_dpbf16ps(5, 3, 0);
-                    _tile_dpbf16ps(6, 2, 1);
-                    _tile_dpbf16ps(7, 3, 1);
-                }
             }
             _tile_stored(4, S, 128);
             _tile_stored(5, S + 16 * 32, 128);
@@ -4667,8 +4150,6 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
                 _mm512_storeu_si512((__m512i *) (al + k), (__m512i) _mm512_cvtne2ps_pbh(
                     _mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w))));
             }
-            amx_demote(ah, (size_t) K * sizeof(ggml_bf16_t));
-            amx_demote(al, (size_t) K * sizeof(ggml_bf16_t));
         }
         if (dbg) c2 = ggml_time_us();
         ggml_barrier(params->threadpool);
