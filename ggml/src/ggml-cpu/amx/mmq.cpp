@@ -2578,6 +2578,8 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     const int Mp = GGML_PAD(M, 32);
     ggml_bf16_t * A = (ggml_bf16_t *) params->wdata;
     GGML_ASSERT(params->wsize >= (size_t) Mp * K * sizeof(ggml_bf16_t));
+    // GGML_AMX_BF16_DBG: bit 0 scalar dequant, bit 1 scalar product instead of tiles
+    static const int dbg = getenv("GGML_AMX_BF16_DBG") ? atoi(getenv("GGML_AMX_BF16_DBG")) : 0;
 
     // A -> bf16 (padding rows zero)
     {
@@ -2612,8 +2614,18 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
         if (cb != strip) {
             for (int t = 0; t < 2; ++t) {
                 for (int kb = 0; kb < KB; ++kb) {
-                    amx_dequant_q8_0_tile_bf16(Bt.data() + ((size_t) t * KB + kb) * 512,
-                        (const char *) src0->data + PACKED_INDEX(cb * 2 + t, kb, KB, TILE_SIZE));
+                    ggml_bf16_t * o = Bt.data() + ((size_t) t * KB + kb) * 512;
+                    const char * pk = (const char *) src0->data + PACKED_INDEX(cb * 2 + t, kb, KB, TILE_SIZE);
+                    if (dbg & 1) {
+                        // scalar reference of the layout: int8 at (k/4)*64 + n*4 + k%4, bf16 out at (k/2)*32 + n*2 + k%2
+                        const ggml_half * d = (const ggml_half *) (pk + TILE_N * TILE_K);
+                        for (int k = 0; k < 32; ++k) for (int n = 0; n < 16; ++n) {
+                            const float v = (float) ((const int8_t *) pk)[(k / 4) * 64 + n * 4 + k % 4] * GGML_CPU_FP16_TO_FP32(d[n]);
+                            o[(k / 2) * 32 + n * 2 + k % 2] = GGML_FP32_TO_BF16(v);
+                        }
+                    } else {
+                        amx_dequant_q8_0_tile_bf16(o, pk);
+                    }
                 }
             }
             strip = cb;
@@ -2621,6 +2633,18 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
         const int mb0 = (int) ((int64_t) mc * MB / MC), mb1 = (int) ((int64_t) (mc + 1) * MB / MC);
         for (int mb = mb0; mb < mb1; ++mb) {
             const int r = mb * 32;
+            if (dbg & 2) {
+                for (int rr = r; rr < std::min(r + 32, M); ++rr) for (int c = 0; c < 32; ++c) {
+                    const int t = c / 16, n = c % 16;
+                    float acc = 0;
+                    for (int k = 0; k < K; ++k) {
+                        const ggml_bf16_t b = Bt[((size_t) t * KB + k / 32) * 512 + ((k % 32) / 2) * 32 + n * 2 + k % 2];
+                        acc += GGML_BF16_TO_FP32(A[(size_t) rr * K + k]) * GGML_BF16_TO_FP32(b);
+                    }
+                    ((float *) dst->data)[(size_t) rr * ldc + cb * 32 + c] = acc;
+                }
+                continue;
+            }
             _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
             for (int kb = 0; kb < KB; ++kb) {
                 _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
