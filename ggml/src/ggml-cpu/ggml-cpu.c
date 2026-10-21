@@ -3659,6 +3659,15 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     set_numa_thread_affinity(state->ith);
 #endif
 
+#if defined(__SSE__)
+    // GGML_CPU_FTZ=1: denormals flushed to zero (FTZ | DAZ) while this thread computes the graph (A/B: ftz)
+    static int ftz_env = -1;
+    if (ftz_env < 0) { const char * e = getenv("GGML_CPU_FTZ"); ftz_env = e ? atoi(e) : 0; }
+    const unsigned int csr_saved = _mm_getcsr();
+    const int ftz_on = ggml_cpu_ab_pick("ftz", ftz_env);
+    if (ftz_on) _mm_setcsr(csr_saved | 0x8040);
+#endif
+
     struct ggml_compute_params params = {
         /*.ith        =*/ state->ith,
         /*.nth        =*/ atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK,
@@ -3678,6 +3687,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         ggml_graph_compute_groups(state, params);
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
         ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
+#endif
+#if defined(__SSE__)
+        if (ftz_on) _mm_setcsr(csr_saved);
 #endif
         return 0;
     }
@@ -3766,6 +3778,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
+#endif
+#if defined(__SSE__)
+    if (ftz_on) _mm_setcsr(csr_saved);
 #endif
 
     return 0;
