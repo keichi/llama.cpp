@@ -4496,6 +4496,8 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
             cur_b.store(it->second.data(), std::memory_order_relaxed);
             cur_new.store(fresh, std::memory_order_relaxed);
         }
+        const int64_t c0 = dbg ? ggml_time_us() : 0;
+        int64_t c1 = 0, c2 = 0, c3 = 0;
         // A rows in the shared work-buffer ring
         const size_t a_bytes = GGML_PAD((size_t) 2 * Mp * K * sizeof(ggml_bf16_t), 4096);
         const size_t aoff = amx_ring_get(params, a_bytes);
@@ -4503,6 +4505,7 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
         ggml_barrier(params->threadpool);
         amx_ring_commit(params, aoff, a_bytes);
         ggml_bf16_t * B = cur_b.load(std::memory_order_relaxed);
+        if (dbg) c1 = ggml_time_us();
         int ib, ie;
         if (cur_new.load(std::memory_order_relaxed)) {
             balance211((int) (NBc * 2 * KB), params->nth, params->ith, ib, ie);
@@ -4533,11 +4536,16 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
                     _mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w))));
             }
         }
+        if (dbg) c2 = ggml_time_us();
         ggml_barrier(params->threadpool);
+        if (dbg) c3 = ggml_time_us();
         amx_tile_config_bf16();
         alignas(64) float ctmp[32 * 32];
         const int ldc = dst->nb[1] / sizeof(float);
         balance211((int) (NBc * MB), params->nth, params->ith, ib, ie);
+        struct f32_timer { int on, ith; int64_t c0, c1, c2, c3; ~f32_timer() { if (on) fprintf(stderr, "f32amx ith=%d first-barrier %lld convert %lld wait %lld compute %lld\n", ith,
+            (long long) (c1 - c0), (long long) (c2 - c1), (long long) (c3 - c2), (long long) (ggml_time_us() - c3)); } }
+            ft { dbg && (params->ith == 0 || params->ith == params->nth - 1), params->ith, c0, c1, c2, c3 };
         for (int it = ib; it < ie; ++it) {
             const int64_t cb = it / MB, mb = it % MB, r = mb * 32;
             const ggml_bf16_t * Bh = B + cb * strip, * Bl = Bh + 2 * KB * 512;
