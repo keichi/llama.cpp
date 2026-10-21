@@ -11229,11 +11229,14 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 }
 
 // ggml_compute_forward_gated_delta_net
+// rows [j0, j1) of each head's state (column j of S): every row is updated independently of the others
 static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_compute_params * params,
     ggml_tensor * dst,
     int64_t ir0,
-    int64_t ir1) {
+    int64_t ir1,
+    int64_t j0,
+    int64_t j1) {
 
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
@@ -11320,7 +11323,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // copy input state into the working buffer and operate in-place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        memcpy(s_out + j0 * S_v, s_in + j0 * S_v, (j1 - j0) * S_v * sizeof(float));
 
         // attn output pointer for first token of this (head, seq)
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
@@ -11342,27 +11345,27 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                     delta[i] = expf(g_d[i]);
                 }
                 // S[i][:] *= exp(g[i]) => for each row j of M: M[j][i] *= exp(g[i])
-                for (int64_t j = 0; j < S_v; ++j) {
+                for (int64_t j = j0; j < j1; ++j) {
                     ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
                 }
             } else {
-                ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
+                ggml_vec_scale_f32((j1 - j0) * S_v, s_out + j0 * S_v, expf(g_d[0]));
             }
 
             // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
-            for (int64_t j = 0; j < S_v; ++j) {
+            for (int64_t j = j0; j < j1; ++j) {
                 float sum = 0.0f;
                 ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
                 delta[j] = (v_d[j] - sum) * beta_val;
             }
 
             // outer product: S[i][j] += k[i] * delta[j] => M[j][i] += delta[j] * k[i]
-            for (int64_t j = 0; j < S_v; ++j) {
+            for (int64_t j = j0; j < j1; ++j) {
                 ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
             }
 
             // attn_out[j] = sum_i S[i][j] * q[i] = dot(row j of M, q)
-            for (int64_t j = 0; j < S_v; ++j) {
+            for (int64_t j = j0; j < j1; ++j) {
                 float sum = 0.0f;
                 ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
                 attn_data[j] = sum * scale;
@@ -11375,7 +11378,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 if (target_slot >= 0 && target_slot < K) {
                     float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
                                      (iv3 * H + iv1) * S_v * S_v;
-                    memcpy(curr_state_o, s_out, S_v * S_v * sizeof(float));
+                    memcpy(curr_state_o + j0 * S_v, s_out + j0 * S_v, (j1 - j0) * S_v * sizeof(float));
                 }
             }
         }
@@ -11388,13 +11391,18 @@ static void ggml_compute_forward_gated_delta_net_f32(
         ggml_tensor * dst) {
 
     ggml_tensor * V = dst->src[2];
-    int64_t nr = V->ne[1] * V->ne[3];
-
-    // disable for NUMA
-    const bool disable_chunking = ggml_is_numa();
+    const int64_t S_v = V->ne[0];
+    const int64_t nh  = V->ne[1] * V->ne[3];
 
     int nth = params->nth;
     int ith = params->ith;
+
+    // fewer heads than threads (qwen4exp: 48 heads): also split each head's S_v state rows into NB blocks
+    const int64_t NB = std::max<int64_t>(1, std::min<int64_t>(S_v / 16, (2 * nth + nh - 1) / nh));
+    int64_t nr = nh * NB;
+
+    // disable for NUMA
+    const bool disable_chunking = ggml_is_numa();
 
     // 4x chunks per thread
     int nth_scaled = nth * 4;
@@ -11419,7 +11427,10 @@ static void ggml_compute_forward_gated_delta_net_f32(
         const int64_t ir0 = dr * current_chunk;
         const int64_t ir1 = MIN(ir0 + dr, nr);
 
-        ggml_compute_forward_gated_delta_net_one_chunk(params, dst, ir0, ir1);
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t b = ir % NB;
+            ggml_compute_forward_gated_delta_net_one_chunk(params, dst, ir / NB, ir / NB + 1, b * S_v / NB, (b + 1) * S_v / NB);
+        }
         current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
     }
 }
