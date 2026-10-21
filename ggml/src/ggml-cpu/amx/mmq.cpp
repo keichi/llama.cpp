@@ -4136,32 +4136,34 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
     const __m512i col_idx = _mm512_set_epi32(15 * 16, 14 * 16, 13 * 16, 12 * 16, 11 * 16, 10 * 16, 9 * 16, 8 * 16,
                                              7 * 16, 6 * 16, 5 * 16, 4 * 16, 3 * 16, 2 * 16, 16, 0);
     {
-        // A rows and B columns, split into bf16 hi / lo
+        // A rows, then B tiles (one thread per 16-col x 32-k tile, so no two threads write the same cache line),
+        // split into bf16 hi / lo
         int ib, ie;
-        balance211((int) (Mp + N), params->nth, params->ith, ib, ie);
+        balance211((int) Mp, params->nth, params->ith, ib, ie);
         for (int i = ib; i < ie; ++i) {
-            if (i < Mp) {
-                ggml_bf16_t * ah = Ah + (size_t) i * K, * al = Al + (size_t) i * K;
-                if (i >= M) { memset(ah, 0, K * 2); memset(al, 0, K * 2); continue; }
-                const float * x = (const float *) ((const char *) X->data + i * X->nb[1]);
-                for (int64_t k = 0; k < K; k += 32) {
-                    const __m512 lo = _mm512_loadu_ps(x + k), hi = _mm512_loadu_ps(x + k + 16);
-                    const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
-                    _mm512_storeu_si512((__m512i *) (ah + k), w);
-                    _mm512_storeu_si512((__m512i *) (al + k), (__m512i) _mm512_cvtne2ps_pbh(
-                        _mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w))));
-                }
-            } else {
-                const int64_t n = i - Mp, cb = n / 32, t = (n % 32) / 16, j = n % 16;
-                const float * wr = (const float *) ((const char *) W->data + n * W->nb[1]);
-                ggml_bf16_t * base = Bs + cb * strip;
-                for (int64_t kb = 0; kb < KB; ++kb) {
-                    const __m512 lo = _mm512_loadu_ps(wr + kb * 32), hi = _mm512_loadu_ps(wr + kb * 32 + 16);
-                    const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
-                    const __m512i wl = (__m512i) _mm512_cvtne2ps_pbh(_mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w)));
-                    _mm512_i32scatter_epi32((int32_t *) (base + (t * KB + kb) * 512) + j, col_idx, w, 4);
-                    _mm512_i32scatter_epi32((int32_t *) (base + ((2 + t) * KB + kb) * 512) + j, col_idx, wl, 4);
-                }
+            ggml_bf16_t * ah = Ah + (size_t) i * K, * al = Al + (size_t) i * K;
+            if (i >= M) { memset(ah, 0, K * 2); memset(al, 0, K * 2); continue; }
+            const float * x = (const float *) ((const char *) X->data + i * X->nb[1]);
+            for (int64_t k = 0; k < K; k += 32) {
+                const __m512 lo = _mm512_loadu_ps(x + k), hi = _mm512_loadu_ps(x + k + 16);
+                const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
+                _mm512_storeu_si512((__m512i *) (ah + k), w);
+                _mm512_storeu_si512((__m512i *) (al + k), (__m512i) _mm512_cvtne2ps_pbh(
+                    _mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w))));
+            }
+        }
+        balance211((int) (NBc * 2 * KB), params->nth, params->ith, ib, ie);
+        for (int i = ib; i < ie; ++i) {
+            const int64_t cb = i / (2 * KB), t = (i / KB) % 2, kb = i % KB;
+            ggml_bf16_t * base = Bs + cb * strip;
+            int32_t * th = (int32_t *) (base + (t * KB + kb) * 512), * tl = (int32_t *) (base + ((2 + t) * KB + kb) * 512);
+            for (int j = 0; j < 16; ++j) {
+                const float * wr = (const float *) ((const char *) W->data + (cb * 32 + t * 16 + j) * W->nb[1]) + kb * 32;
+                const __m512 lo = _mm512_loadu_ps(wr), hi = _mm512_loadu_ps(wr + 16);
+                const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
+                const __m512i wl = (__m512i) _mm512_cvtne2ps_pbh(_mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w)));
+                _mm512_i32scatter_epi32(th + j, col_idx, w, 4);
+                _mm512_i32scatter_epi32(tl + j, col_idx, wl, 4);
             }
         }
     }
