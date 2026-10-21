@@ -12,6 +12,7 @@
 #include "ggml-quants.h"
 #include "vec.h"
 #include <cstring>
+#include <atomic>
 #include <algorithm>
 #include <type_traits>
 #include <vector>
@@ -2447,9 +2448,66 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
     GGML_DISPATCH_QTYPES(TYPE, [&] {
         const size_t row_size_A = K / blck_size * sizeof(vec_dot_type);
         desired_wsize = n_batch * M * row_size_A;
+        if (M == 1 && n_batch == 1) {
+            // split-K partial sums of the barrier-free M=1 path (amx_mm1_nb): at most KB/8 slices
+            desired_wsize = GGML_PAD(desired_wsize, 64) + (size_t) std::max(1, (int) (K / blck_size / 8)) * dst->ne[0] * sizeof(float);
+        }
     });
 
     return desired_wsize;
+}
+
+// M=1 dense matmul with split-K but no barrier inside: every thread quantizes the input row itself; each output
+// block has a counter, and the thread that adds the last K slice reduces the partial sums (stream-K style fixup).
+// Same slices, kernels and reduction order as the default path, so the result is bit for bit the same.
+// GGML_AMX_MM_NB=1 enables (A/B: mm_nb); only with GGML_AMX_SPLITK=0.
+static std::atomic<int> amx_nb_cnt[8192];
+static bool amx_mm1_nb(const ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const enum ggml_type TYPE = src0->type;
+    const int K = src0->ne[0], N = dst->ne[0];
+    constexpr int BN = 64;
+    if (!qtype_has_amx_kernels(TYPE) || N % BN != 0 || N / BN > 8192 || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
+        return false;
+    }
+    GGML_DISPATCH_QTYPES(TYPE, [&] {
+        const int KB = K / blck_size;
+        const int TILE_SIZE = get_tile_size<type>();
+        const int row_size_A = KB * sizeof(vec_dot_type);
+        const int NB = N / BN;
+        const int KS = NB < params->nth ? std::max(1, std::min(params->nth / NB, KB / 8)) : 1;
+        float * partial = (float *) ((char *) params->wdata + GGML_PAD((size_t) row_size_A, 64));
+        GGML_ASSERT(KS == 1 || params->wsize >= GGML_PAD((size_t) row_size_A, 64) + (size_t) KS * N * sizeof(float));
+
+        int ib, ie;
+        balance211(NB * KS, params->nth, params->ith, ib, ie);
+        if (ib >= ie) return;
+        thread_local std::vector<char> qa_l;
+        if (qa_l.size() < (size_t) row_size_A) qa_l.resize(row_size_A);
+        from_float<vec_dot_type>((const float *) src1->data, qa_l.data(), K);
+
+        for (int i = ib; i < ie; ++i) {
+            const int ks = i % KS, nb = i / KS;
+            const int kb0 = (int) ((int64_t) ks * KB / KS), kb1 = (int) ((int64_t) (ks + 1) * KB / KS);
+            float * out = KS > 1 ? partial + (size_t) ks * N + nb * BN : (float *) dst->data + nb * BN;
+            tinygemm_kernel_vnni<vec_dot_type, type, float, 1, BN, blck_size>::apply(KB, qa_l.data(),
+                (const char *) src0->data + PACKED_INDEX(nb * (BN / TILE_N), 0, KB, TILE_SIZE), out, N, kb0, kb1);
+            if (KS > 1 && amx_nb_cnt[nb].fetch_add(1, std::memory_order_acq_rel) == KS - 1) {
+                float * y = (float *) dst->data + nb * BN;
+                for (int n = 0; n < BN; ++n) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < KS; ++k) {
+                        acc += partial[(size_t) k * N + nb * BN + n];
+                    }
+                    y[n] = acc;
+                }
+                // reused by the next matmul only after this node's barrier
+                amx_nb_cnt[nb].store(0, std::memory_order_relaxed);
+            }
+        }
+    });
+    return true;
 }
 
 // NB: mixed dtype gemm with Advanced Matrix Extensions (Intel AMX)
@@ -2464,6 +2522,11 @@ static bool amx_mm1_fast_ok(struct ggml_tensor * const * dsts, int nw);
 static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw, struct ggml_tensor * glu = nullptr);
 
 void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_tensor * dst) {
+    static const int mm_nb_env = getenv("GGML_AMX_MM_NB") ? atoi(getenv("GGML_AMX_MM_NB")) : 0;
+    static const int splitk_env = getenv("GGML_AMX_SPLITK") ? atoi(getenv("GGML_AMX_SPLITK")) : 4;
+    if (dst->ne[1] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1 && splitk_env == 0 && ggml_cpu_ab_pick("mm_nb", mm_nb_env) && amx_mm1_nb(params, dst)) {
+        return;
+    }
     // M=1 without internal barriers (per-thread input quantization, no split-K): GGML_AMX_MM_FAST=1 (A/B: mm_fast)
     static const int mm_fast_env = getenv("GGML_AMX_MM_FAST") ? atoi(getenv("GGML_AMX_MM_FAST")) : 0;
     if (dst->ne[1] == 1 && ggml_cpu_ab_pick("mm_fast", mm_fast_env) && amx_mm1_fast_ok(&dst, 1)) {
