@@ -3349,15 +3349,24 @@ static void opprof_dump(void) {
         fprintf(stderr, "%-24s %10ld %10.3f %10.3f %6.1f %9.1f\n", i < GGML_OP_COUNT ? ggml_op_name(i) : i == OPPROF_N - 1 ? "(solo-seg barrier)" : ggml_unary_op_name(i - GGML_OP_COUNT),
                 opprof_cnt[i], opprof_comp[i], opprof_tot[i], 100 * opprof_tot[i] / all, opprof_comp[i] > 0 ? opprof_bytes[i] / opprof_comp[i] / 1e9 : 0.0);
 }
-#define OPPROF_W 512
+#define OPPROF_W 2048
 static char   opprof_wname[OPPROF_W][96];
 static double opprof_wcomp[OPPROF_W], opprof_wtot[OPPROF_W];
 static long   opprof_wcnt[OPPROF_W];
 static int    opprof_nw;
 static int opprof_wkey(const struct ggml_tensor * n) {
-    if (n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID && n->op != GGML_OP_GET_ROWS) return -1;
-    const struct ggml_tensor * w = n->src[0];
     char k[96]; int j = 0;
+    if (n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_MUL_MAT_ID && n->op != GGML_OP_GET_ROWS) {
+        // GGML_CPU_OPPROF=2: every other op by name (layer index stripped), op and output shape
+        if (opprof_on < 2) return -1;
+        for (const char * c = n->name; *c && j < 36; c++) if (*c < '0' || *c > '9') k[j++] = *c;
+        snprintf(k + j, sizeof k - j, " %s [%lld,%lld,%lld,%lld]", ggml_op_desc(n), (long long) n->ne[0], (long long) n->ne[1],
+                 (long long) n->ne[2], (long long) n->ne[3]);
+        for (int i = 0; i < opprof_nw; i++) if (!strcmp(opprof_wname[i], k)) return i;
+        if (opprof_nw == OPPROF_W) return -1;
+        strcpy(opprof_wname[opprof_nw], k); return opprof_nw++;
+    }
+    const struct ggml_tensor * w = n->src[0];
     for (const char * c = w->name; *c && j < 40; c++) if (*c < '0' || *c > '9') k[j++] = *c;  // strip layer index
     snprintf(k + j, sizeof k - j, " %s %s %s [%lld,%lld]x%lld", ggml_op_name(n->op), ggml_type_name(w->type),
              w->buffer ? ggml_backend_buffer_name(w->buffer) : "-", (long long) w->ne[0], (long long) w->ne[1], (long long) n->src[1]->ne[1]);
@@ -3963,7 +3972,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     ggml_cpu_small_now = ggml_cpu_ab_pick("small", 1) ? ggml_cpu_small_n : 0;
     ggml_cpu_spinbar_now = ggml_cpu_ab_pick("spinbar", ggml_cpu_spinbar);
     if (ggml_cpu_elide_now) ggml_cpu_elide_prepare(cgraph);
-    if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") != NULL; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); } }
+    if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") ? MAX(1, atoi(getenv("GGML_CPU_OPPROF"))) : 0; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); } }
     ggml_cpu_init();
 
     GGML_ASSERT(cplan);
