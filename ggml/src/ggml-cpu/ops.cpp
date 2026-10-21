@@ -21,6 +21,7 @@ static inline bool ggml_cpu_rowblk(int64_t n, int ith, int nth, int64_t * r0, in
 }
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 
@@ -11640,6 +11641,20 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
     const float scale = 1.0f / sqrtf((float) D);
     const size_t per_chunk = (size_t) 2 * C * C + C + (size_t) C * D;
     float * wbase = (float *) GGML_PAD((uintptr_t) params->wdata, 64);
+    // GGML_CPU_GDN_OWNBUF=1 (default): phase 1 writes to a buffer of its own instead of the shared work buffer,
+    // whose lines the previous ops left in every core's cache (writing there first invalidates all those copies)
+    static const int ownbuf = getenv("GGML_CPU_GDN_OWNBUF") ? atoi(getenv("GGML_CPU_GDN_OWNBUF")) : 1;
+    static std::vector<float> gdn_buf;
+    static std::atomic<float *> gdn_ptr{nullptr};
+    if (ownbuf) {
+        const size_t need = ggml_cpu_gdn_chunk_wsize(dst, params->nth) / sizeof(float) + 64;
+        if (params->ith == 0) {
+            if (gdn_buf.size() < need) gdn_buf.resize(need);
+            gdn_ptr.store((float *) GGML_PAD((uintptr_t) gdn_buf.data(), 64), std::memory_order_relaxed);
+        }
+        ggml_barrier(params->threadpool);
+        wbase = gdn_ptr.load(std::memory_order_relaxed);
+    }
     float * pthread = wbase + NS * H * nch * per_chunk;
     const size_t per_thread = (size_t) D * 16 + (size_t) 4 * C * 16 + 64;
     auto qrow = [&](int64_t sq, int64_t h, int64_t t) { return (const float *) ((const char *) src_q->data + (sq / rq3) * src_q->nb[3] + t * src_q->nb[2] + (h % neq1) * src_q->nb[1]); };
