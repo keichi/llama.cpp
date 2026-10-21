@@ -3117,8 +3117,8 @@ static int ggml_cpu_sibling_count(const struct ggml_cgraph * g, int i) {
     while (n < 4 && i + n < g->n_nodes) {
         struct ggml_tensor * b = g->nodes[i + n];
         if ((b->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || b->op != a->op || b->src[1] != a->src[1]) break;
-        // thread groups: a run must be all big or all small, or the groups would disagree on barriers
-        if (ggml_cpu_node_big(b) != ggml_cpu_node_big(a)) break;
+        // thread groups: a run that starts small must stay small (all threads run a run that starts big)
+        if (!ggml_cpu_node_big(a) && ggml_cpu_node_big(b)) break;
         struct ggml_tensor * d[4];
         for (int k = 0; k <= n; k++) d[k] = g->nodes[i + k];
         if (!ggml_cpu_amx_siblings_ok(d, n + 1)) break;

@@ -2913,14 +2913,24 @@ static bool amx_mmid_fast(const ggml_compute_params * params, struct ggml_tensor
 
 // Barrier-free M=1 MUL_MAT for nw siblings sharing src1 (each thread quantizes the input row itself, no split-K).
 // Callers check amx_mm1_fast_ok first.
+// a sibling weight in a plain (non-AMX) Q8_0 buffer, e.g. too few columns for AMX packing (qwen4exp ssm_alpha/beta,
+// hc inject): computed row by row with ggml's q8_0 dot product on the same quantized input
+static bool amx_is_plain_q8_0(const struct ggml_tensor * w) {
+    return w->type == GGML_TYPE_Q8_0 && (!w->buffer || ggml_backend_buffer_get_type(w->buffer) != ggml_backend_amx_buffer_type()) &&
+        ggml_is_contiguous(w);
+}
 static bool amx_mm1_fast_ok(struct ggml_tensor * const * dsts, int nw) {
     const struct ggml_tensor * a = dsts[0]->src[0];
     if (!qtype_has_amx_kernels(a->type)) return false;
+    if (!a->buffer || ggml_backend_buffer_get_type(a->buffer) != ggml_backend_amx_buffer_type()) return false;
+    const bool q8_input = a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q4_0;  // input quantized as q8_0
     for (int w = 0; w < nw; ++w) {
         const struct ggml_tensor * d = dsts[w];
         const struct ggml_tensor * w0 = d->src[0];
-        if (d->op != GGML_OP_MUL_MAT || w0->type != a->type || w0->ne[0] != a->ne[0] || d->src[1] != dsts[0]->src[1]) return false;
-        if (d->ne[1] != 1 || d->ne[2] != 1 || d->ne[3] != 1 || w0->ne[1] % 16 != 0 || d->type != GGML_TYPE_F32) return false;
+        if (d->op != GGML_OP_MUL_MAT || w0->ne[0] != a->ne[0] || d->src[1] != dsts[0]->src[1]) return false;
+        if (d->ne[1] != 1 || d->ne[2] != 1 || d->ne[3] != 1 || d->type != GGML_TYPE_F32) return false;
+        if (w > 0 && q8_input && amx_is_plain_q8_0(w0)) continue;
+        if (w0->type != a->type || w0->ne[1] % 16 != 0) return false;
         if (!w0->buffer || ggml_backend_buffer_get_type(w0->buffer) != ggml_backend_amx_buffer_type()) return false;
     }
     return dsts[0]->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(dsts[0]->src[1]);
@@ -2935,20 +2945,23 @@ static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor 
         const int row_size_A = KB * sizeof(vec_dot_type);
         // with glu (gate, up, swiglu fused) an item covers the same columns of both weights
         const int nwi = glu ? 1 : nw;
+        auto plain = [&](int w) { return w > 0 && amx_is_plain_q8_0(dsts[w]->src[0]); };
         int64_t cols = 0;
-        for (int w = 0; w < nwi; ++w) cols += dsts[w]->ne[0];
+        for (int w = 0; w < nwi; ++w) if (!plain(w)) cols += dsts[w]->ne[0];
         int BN = 16;
         {
             int64_t best = INT64_MAX;
             for (int bn : { 16, 32, 64 }) {
                 bool ok = true;
-                for (int w = 0; w < nw; ++w) ok = ok && dsts[w]->ne[0] % bn == 0;
+                for (int w = 0; w < nw; ++w) ok = ok && (plain(w) || dsts[w]->ne[0] % bn == 0);
                 if (!ok) continue;
                 const int64_t cost = div_up(cols / bn, (int64_t) params->nth) * bn;
                 if (cost < best) { best = cost; BN = bn; }
             }
         }
-        const int n_items = (int) (cols / BN);
+        // plain q8_0 weights: one item per 16 rows, after the AMX column blocks
+        int n_items = (int) (cols / BN);
+        for (int w = 0; w < nwi; ++w) if (plain(w)) n_items += (int) div_up(dsts[w]->ne[0], (int64_t) 16);
         int ib, ie;
         balance211(n_items, params->nth, params->ith, ib, ie);
         if (ib >= ie) return;
@@ -2966,7 +2979,20 @@ static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor 
         float c_g[64], c_u[64];
         for (int i = ib; i < ie; ++i) {
             int w = 0, nb = i;
-            while (nb >= dsts[w]->ne[0] / BN) { nb -= (int) (dsts[w]->ne[0] / BN); w++; }
+            auto blocks = [&](int k) { return plain(k) ? 0 : (int) (dsts[k]->ne[0] / BN); };
+            while (w < nwi && nb >= blocks(w)) { nb -= blocks(w); w++; }
+            if (w == nwi) {
+                // plain q8_0 rows
+                w = 0;
+                while (!plain(w)) w++;
+                while (nb >= (int) div_up(dsts[w]->ne[0], (int64_t) 16)) { nb -= (int) div_up(dsts[w]->ne[0], (int64_t) 16); w++; while (!plain(w)) w++; }
+                const struct ggml_tensor * W = dsts[w]->src[0];
+                const int r0 = nb * 16, r1 = std::min<int>(r0 + 16, (int) dsts[w]->ne[0]);
+                for (int r = r0; r < r1; ++r) {
+                    ggml_vec_dot_q8_0_q8_0(K, (float *) dsts[w]->data + r, 0, (const char *) W->data + r * W->nb[1], 0, qa_l.data(), 0, 1);
+                }
+                continue;
+            }
             if (glu) {
                 block(0, nb, c_g);
                 block(1, nb, c_u);
