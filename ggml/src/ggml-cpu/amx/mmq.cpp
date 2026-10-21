@@ -2685,7 +2685,7 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     static const int tme = getenv("GGML_AMX_BF16_TIME") ? atoi(getenv("GGML_AMX_BF16_TIME")) : 0;
     struct phase_timer {
         int on, ith; int64_t t0, t1 = 0, t2 = 0; int K, N; const char * w; const char * x; int64_t xnb1; const char * xop; const char * xop0;
-        long flt0 = 0, flt1 = 0; int xnode[4] = {-9, -9, -9, -9};
+        long flt0 = 0, flt1 = 0; int xnode[4] = {-9, -9, -9, -9}; int64_t tread = 0; const char * xop1 = "-";
         static long minflt() {
 #if defined(__linux__)
             struct rusage ru;
@@ -2696,14 +2696,29 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
 #endif
         }
         ~phase_timer() {
-            if (on) fprintf(stderr, "bf16time ith=%d K=%d N=%d conv %lld wait %lld rest %lld w=%s x=%s xnb1=%lld xop=%s<-%s convflt %ld xnode %d,%d,%d,%d\n", ith, K, N,
+            if (on) fprintf(stderr, "bf16time ith=%d K=%d N=%d conv %lld wait %lld rest %lld w=%s x=%s xnb1=%lld xop=%s<-%s convflt %ld xnode %d,%d,%d,%d preread %lld xop1=%s\n", ith, K, N,
                 (long long) (t1 - t0), (long long) (t2 - t1), (long long) (ggml_time_us() - t2), w, x, (long long) xnb1, xop, xop0, flt1 - flt0,
-                xnode[0], xnode[1], xnode[2], xnode[3]);
+                xnode[0], xnode[1], xnode[2], xnode[3], (long long) tread, xop1);
         }
-    } pt { tme && (tme == 2 || params->ith == 0 || params->ith == params->nth - 1), params->ith, tme ? ggml_time_us() : 0, 0, 0, K, N,
+    } pt { tme && (tme >= 2 || params->ith == 0 || params->ith == params->nth - 1), params->ith, tme ? ggml_time_us() : 0, 0, 0, K, N,
            src0->name, src1->name, (int64_t) src1->nb[1], ggml_op_desc(src1),
            src1->src[0] ? ggml_op_desc(src1->src[0]) : "-" };
     if (pt.on) pt.flt0 = phase_timer::minflt();
+    if (pt.on && src1->src[0] && src1->src[0]->src[0]) pt.xop1 = ggml_op_desc(src1->src[0]->src[0]);
+    if (tme == 3) {
+        // read this thread's rows once before converting them: separates fetching the data from the conversion
+        int rb, re;
+        balance211(Mp, params->nth, params->ith, rb, re);
+        const int64_t tr0 = ggml_time_us();
+        __m512 acc = _mm512_setzero_ps();
+        for (int r = rb; r < re && r < M; ++r) {
+            const float * x = (const float *) ((const char *) src1->data + r * src1->nb[1]);
+            for (int k = 0; k + 16 <= K; k += 16) acc = _mm512_add_ps(acc, _mm512_loadu_ps(x + k));
+        }
+        volatile float sink = _mm512_reduce_add_ps(acc); (void) sink;
+        pt.tread = ggml_time_us() - tr0;
+        pt.t0 = ggml_time_us();
+    }
 #if defined(__linux__)
     if (pt.on && params->ith == 0) {
         // NUMA node of 4 pages of the input (start, 1/3, 2/3, end): move_pages with nodes = NULL only queries
