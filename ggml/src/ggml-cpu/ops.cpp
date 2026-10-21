@@ -11392,7 +11392,39 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 }
                 const float kq = _mm512_reduce_add_ps(vkq);
                 const __m512 valpha = _mm512_set1_ps(alpha);
-                for (int64_t j = j0; j < j1; ++j) {
+                // 4 rows at a time: 8 independent accumulation chains instead of 2 (A/B: gdn4)
+                static const int gdn_rows4 = getenv("GGML_CPU_GDN_ROWS4") ? atoi(getenv("GGML_CPU_GDN_ROWS4")) : 1;
+                int64_t j = j0;
+                if (!kda && ggml_cpu_ab_pick("gdn4", gdn_rows4)) {
+                    for (; j + 4 <= j1; j += 4) {
+                        float * row = s_out + j * S_v;
+                        __m512 va[4], vb[4];
+                        for (int u = 0; u < 4; ++u) { va[u] = _mm512_setzero_ps(); vb[u] = _mm512_setzero_ps(); }
+                        for (int64_t i = 0; i < S_v; i += 16) {
+                            const __m512 k16 = _mm512_load_ps(kt + i), q16 = _mm512_load_ps(qt + i);
+                            for (int u = 0; u < 4; ++u) {
+                                const __m512 r = _mm512_loadu_ps(row + u * S_v + i);
+                                va[u] = _mm512_fmadd_ps(r, k16, va[u]);
+                                vb[u] = _mm512_fmadd_ps(r, q16, vb[u]);
+                            }
+                        }
+                        __m512 vd[4];
+                        for (int u = 0; u < 4; ++u) {
+                            const float a = alpha * _mm512_reduce_add_ps(va[u]), b = alpha * _mm512_reduce_add_ps(vb[u]);
+                            const float d = (v_d[j + u] - a) * beta_val;
+                            attn_data[j + u] = (b + d * kq) * scale;
+                            vd[u] = _mm512_set1_ps(d);
+                        }
+                        for (int64_t i = 0; i < S_v; i += 16) {
+                            const __m512 k16 = _mm512_load_ps(kt + i);
+                            for (int u = 0; u < 4; ++u) {
+                                float * ri = row + u * S_v + i;
+                                _mm512_storeu_ps(ri, _mm512_fmadd_ps(vd[u], k16, _mm512_mul_ps(_mm512_loadu_ps(ri), valpha)));
+                            }
+                        }
+                    }
+                }
+                for (; j < j1; ++j) {
                     float * row = s_out + j * S_v;
                     __m512 va = _mm512_setzero_ps(), vb = _mm512_setzero_ps();
                     for (int64_t i = 0; i < S_v; i += 16) {
@@ -11480,8 +11512,17 @@ static void ggml_compute_forward_gated_delta_net_f32(
     int nth = params->nth;
     int ith = params->ith;
 
-    // fewer heads than threads (qwen4exp: 48 heads): also split each head's S_v state rows into NB blocks
-    const int64_t NB = std::max<int64_t>(1, std::min<int64_t>(S_v / 16, (2 * nth + nh - 1) / nh));
+    // fewer heads than threads (qwen4exp: 48 heads): also split each head's S_v state rows into NB blocks.
+    // NB minimizes the rows of the busiest thread, ceil(nh * NB / nth) / NB (48 heads, 128 threads: 8, not 6)
+    int64_t NB = std::max<int64_t>(1, std::min<int64_t>(S_v / 16, (2 * nth + nh - 1) / nh));
+    static const int gdn_nb = getenv("GGML_CPU_GDN_NB") ? atoi(getenv("GGML_CPU_GDN_NB")) : 1;
+    if (gdn_nb && ggml_cpu_ab_pick("gdnnb", 1) && S_v % 16 == 0) {
+        double best = 1e30;
+        for (int64_t c = 1; c <= S_v / 16; ++c) {
+            const double cost = (double) ((nh * c + nth - 1) / nth) / c;
+            if (cost < best - 1e-9) { best = cost; NB = c; }
+        }
+    }
     int64_t nr = nh * NB;
 
     // disable for NUMA
