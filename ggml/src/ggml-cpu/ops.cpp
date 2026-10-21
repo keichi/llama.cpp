@@ -11660,18 +11660,40 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
         for (int64_t it = a0; it < a1; ++it) {
             const int64_t sq = it / (H * nch), h = (it / nch) % H, c = it % nch, t0 = c * C;
             float * L = wbase + it * per_chunk, * Mq = L + C * C, * gam = Mq + C * C, * Kt = gam + C;
-            float G[GDN_C];
+            alignas(64) float G[GDN_C];
             float acc = 0.0f;
             for (int64_t r = 0; r < C; ++r) { acc += gval(sq, h, t0 + r); G[r] = acc; gam[r] = expf(acc); }
+            // k of the chunk transposed, [D][C]: a row r against all C keys is 4 vectors per element of k_r
+            thread_local std::vector<float> kT;
+            if (kT.size() < (size_t) D * C) kT.resize((size_t) D * C);
+            for (int64_t s2 = 0; s2 < C; ++s2) {
+                const float * ks = krow(sq, h, t0 + s2);
+                for (int64_t i = 0; i < D; ++i) kT[i * C + s2] = ks[i];
+            }
+            static_assert(GDN_C == 64, "4 vectors of 16 per row");
+            const __m512i lane = _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
             for (int64_t r = 0; r < C; ++r) {
                 const float * kr = krow(sq, h, t0 + r), * qr = qrow(sq, h, t0 + r);
                 const float br = bval(sq, h, t0 + r);
-                for (int64_t s2 = 0; s2 < C; ++s2) {
-                    if (s2 > r) { L[r * C + s2] = 0.0f; Mq[r * C + s2] = 0.0f; continue; }
-                    const float * ks = krow(sq, h, t0 + s2);
-                    const float e = expf(G[r] - G[s2]);
-                    Mq[r * C + s2] = e * dot(qr, ks);
-                    L[r * C + s2] = s2 < r ? br * e * dot(kr, ks) : 0.0f;
+                __m512 kk[4], qk[4];
+                for (int u = 0; u < 4; ++u) { kk[u] = _mm512_setzero_ps(); qk[u] = _mm512_setzero_ps(); }
+                for (int64_t i = 0; i < D; ++i) {
+                    const __m512 a = _mm512_set1_ps(kr[i]), b = _mm512_set1_ps(qr[i]);
+                    for (int u = 0; u < 4; ++u) {
+                        const __m512 kv = _mm512_loadu_ps(kT.data() + i * C + u * 16);
+                        kk[u] = _mm512_fmadd_ps(a, kv, kk[u]);
+                        qk[u] = _mm512_fmadd_ps(b, kv, qk[u]);
+                    }
+                }
+                const __m512 gr = _mm512_set1_ps(G[r]), vb = _mm512_set1_ps(br);
+                for (int u = 0; u < 4; ++u) {
+                    const __m512i sidx = _mm512_add_epi32(lane, _mm512_set1_epi32(u * 16));
+                    const __mmask16 le = _mm512_cmple_epi32_mask(sidx, _mm512_set1_epi32((int) r));
+                    const __mmask16 lt = _mm512_cmplt_epi32_mask(sidx, _mm512_set1_epi32((int) r));
+                    // exp(G_r - G_s) only where s <= r (elsewhere the difference can be positive and large)
+                    const __m512 e = ggml_v_expf(_mm512_maskz_sub_ps(le, gr, _mm512_loadu_ps(G + u * 16)));
+                    _mm512_storeu_ps(Mq + r * C + u * 16, _mm512_maskz_mul_ps(le, e, qk[u]));
+                    _mm512_storeu_ps(L + r * C + u * 16, _mm512_maskz_mul_ps(lt, _mm512_mul_ps(vb, e), kk[u]));
                 }
                 const __m512 ed = _mm512_set1_ps(expf(G[C - 1] - G[r]));
                 for (int64_t i = 0; i < D; i += 16) _mm512_storeu_ps(Kt + r * D + i, _mm512_mul_ps(ed, _mm512_loadu_ps(kr + i)));
