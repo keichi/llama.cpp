@@ -3066,7 +3066,7 @@ struct ggml_cplan ggml_graph_plan(
                         size_t n_chunks = n_tasks;
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
-                        cur += MAX(prefill, decode);
+                        cur += MAX(MAX(prefill, decode), ggml_cpu_amx_fa_wsize(node, n_tasks));
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {

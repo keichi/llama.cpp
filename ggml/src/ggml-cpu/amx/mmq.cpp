@@ -3850,4 +3850,211 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
     });
 }
 
+
+// prefill flash attention on AMX-BF16 (f32 q, f16 k/v, optional f16 mask; no softcap / ALiBi / sinks).
+// (1) all threads repack K and V of every kv head into bf16 B tiles in a shared buffer, 32 keys per block:
+//     K block = [DK/32 k-steps][2 key tiles][16 d pairs][16 keys][2], V block = [DV/16 d tiles][16 key pairs][16 d][2];
+// (2) work item = (q head, 32 q rows), largest causal items first: S = Q K^T in 4 tiles, online softmax on
+//     AVX-512, P (bf16) V accumulated into an f32 O buffer through tiles. GGML_CPU_FA_AMX=0 disables (A/B: fa_amx)
+static bool amx_fa_shape_ok(const struct ggml_tensor * dst) {
+    const struct ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2];
+    float softcap, max_bias;
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
+    const int64_t DK = k->ne[0], DV = v->ne[0];
+    return q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+        DK % 32 == 0 && DV % 32 == 0 && DK <= 512 && DV <= 512 && softcap == 0.0f && max_bias == 0.0f &&
+        dst->src[4] == nullptr && q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 && q->ne[1] >= 32 &&
+        q->ne[2] % k->ne[2] == 0 && k->ne[2] == v->ne[2] && (!dst->src[3] || dst->src[3]->type == GGML_TYPE_F16) &&
+        k->nb[0] == 2 && v->nb[0] == 2 && q->nb[0] == 4;
+}
+
+static int amx_fa_env() {
+    static const int e = getenv("GGML_CPU_FA_AMX") ? atoi(getenv("GGML_CPU_FA_AMX")) : 1;
+    return e;
+}
+
+static size_t amx_fa_scratch(int64_t DK, int64_t DV) {
+    return GGML_PAD((size_t) 32 * DK * 2 + 32 * 32 * 4 + 32 * 32 * 2 + (size_t) 32 * DV * 4, 64);
+}
+
+extern "C" size_t ggml_cpu_amx_fa_wsize(const struct ggml_tensor * dst, int nth) {
+    if (!amx_fa_env() || !amx_fa_shape_ok(dst)) return 0;
+    const int64_t DK = dst->src[1]->ne[0], DV = dst->src[2]->ne[0], NB = (dst->src[1]->ne[1] + 31) / 32;
+    return (size_t) dst->src[1]->ne[2] * NB * (DK + DV) * 64 + (size_t) nth * amx_fa_scratch(DK, DV) + 64;
+}
+
+extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    if (!ggml_cpu_ab_pick("fa_amx", amx_fa_env()) || !amx_fa_shape_ok(dst)) return 0;
+    const struct ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
+    const int64_t DK = k->ne[0], DV = v->ne[0], N = q->ne[1], H = q->ne[2], HK = k->ne[2], NK = k->ne[1];
+    const int64_t NB = (NK + 31) / 32, NQT = (N + 31) / 32, KS = DK / 32;
+    if (params->wsize < ggml_cpu_amx_fa_wsize(dst, params->nth)) return 0;
+    float scale;
+    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
+
+    const size_t kblk = (size_t) DK * 32, vblk = (size_t) DV * 32;  // bf16 elements per block
+    ggml_bf16_t * KV = (ggml_bf16_t *) GGML_PAD((uintptr_t) params->wdata, 64);
+    char * scratch = (char *) (KV + (size_t) HK * NB * (kblk + vblk));
+    auto kpk = [&](int64_t h, int64_t b) { return KV + ((size_t) h * NB + b) * (kblk + vblk); };
+
+    if (params->ith == 0) ggml_threadpool_chunk_set(params->threadpool, params->nth);
+    {
+        int ib, ie;
+        balance211((int) (HK * NB), params->nth, params->ith, ib, ie);
+        const __m512i pair_idx = _mm512_set_epi16(31, 15, 30, 14, 29, 13, 28, 12, 27, 11, 26, 10, 25, 9, 24, 8,
+                                                  23, 7, 22, 6, 21, 5, 20, 4, 19, 3, 18, 2, 17, 1, 16, 0);
+        const __m512i col_idx = _mm512_set_epi32(15 * 16, 14 * 16, 13 * 16, 12 * 16, 11 * 16, 10 * 16, 9 * 16, 8 * 16,
+                                                 7 * 16, 6 * 16, 5 * 16, 4 * 16, 3 * 16, 2 * 16, 16, 0);
+        for (int it = ib; it < ie; ++it) {
+            const int64_t h = it / NB, b = it % NB;
+            ggml_bf16_t * Kp = kpk(h, b), * Vp = Kp + kblk;
+            // K: key j of tile t -> dword column j of rows r (d pair 2r, 2r+1) in k-step s
+            for (int j = 0; j < 32; ++j) {
+                const int64_t key = b * 32 + j;
+                const ggml_fp16_t * kr = key < NK ? (const ggml_fp16_t *) ((const char *) k->data + key * k->nb[1] + h * k->nb[2]) : nullptr;
+                for (int64_t sk = 0; sk < KS; ++sk) {
+                    __m512i w = _mm512_setzero_si512();
+                    if (kr) {
+                        const __m512 lo = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (kr + sk * 32)));
+                        const __m512 hi = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (kr + sk * 32 + 16)));
+                        w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
+                    }
+                    int32_t * tile = (int32_t *) (Kp + ((size_t) sk * 2 + j / 16) * 512);
+                    _mm512_i32scatter_epi32(tile + (j % 16), col_idx, w, 4);
+                }
+            }
+            // V: key pair r, d tile u -> row r = interleave(V[2r][16u..], V[2r+1][16u..])
+            for (int r = 0; r < 16; ++r) {
+                const int64_t k0 = b * 32 + 2 * r, k1 = k0 + 1;
+                const ggml_fp16_t * v0 = k0 < NK ? (const ggml_fp16_t *) ((const char *) v->data + k0 * v->nb[1] + h * v->nb[2]) : nullptr;
+                const ggml_fp16_t * v1 = k1 < NK ? (const ggml_fp16_t *) ((const char *) v->data + k1 * v->nb[1] + h * v->nb[2]) : nullptr;
+                for (int64_t u = 0; u < DV / 16; ++u) {
+                    const __m512 a = v0 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (v0 + u * 16))) : _mm512_setzero_ps();
+                    const __m512 c = v1 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (v1 + u * 16))) : _mm512_setzero_ps();
+                    const __m512i ab = (__m512i) _mm512_cvtne2ps_pbh(c, a);  // lo 16 = a, hi 16 = c
+                    _mm512_storeu_si512((__m512i *) (Vp + (size_t) u * 512 + r * 32), _mm512_permutexvar_epi16(pair_idx, ab));
+                }
+            }
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    amx_tile_config_bf16();
+    ggml_bf16_t * Qb = (ggml_bf16_t *) (scratch + (size_t) params->ith * amx_fa_scratch(DK, DV));
+    float * S = (float *) (Qb + 32 * DK);
+    ggml_bf16_t * P = (ggml_bf16_t *) (S + 32 * 32);
+    float * O = (float *) (P + 32 * 32);
+    float m[32], l[32];
+    const int64_t n_items = H * NQT, gq = H / HK;
+    for (int64_t item = params->ith; item < n_items; item = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        const int64_t qt = NQT - 1 - item / H, hq = item % H, hk = hq / gq;
+        const int64_t q0 = qt * 32, nq = std::min<int64_t>(32, N - q0);
+        for (int r = 0; r < 32; ++r) {
+            ggml_bf16_t * qb = Qb + (size_t) r * DK;
+            if (r >= nq) { memset(qb, 0, DK * 2); continue; }
+            const float * qr = (const float *) ((const char *) q->data + (q0 + r) * q->nb[1] + hq * q->nb[2]);
+            const __m512 sc = _mm512_set1_ps(scale);
+            for (int64_t d = 0; d < DK; d += 32) {
+                _mm512_storeu_si512((__m512i *) (qb + d), (__m512i) _mm512_cvtne2ps_pbh(
+                    _mm512_mul_ps(_mm512_loadu_ps(qr + d + 16), sc), _mm512_mul_ps(_mm512_loadu_ps(qr + d), sc)));
+            }
+        }
+        memset(O, 0, (size_t) 32 * DV * 4);
+        for (int r = 0; r < 32; ++r) { m[r] = -INFINITY; l[r] = 0.0f; }
+
+        for (int64_t b = 0; b < NB; ++b) {
+            // mask (f16 -> f32 into S after the product); skip blocks fully masked for every valid row
+            const ggml_fp16_t * mrow[32];
+            if (mask) {
+                bool all_inf = true;
+                for (int r = 0; r < nq; ++r) {
+                    mrow[r] = (const ggml_fp16_t *) ((const char *) mask->data + (q0 + r) * mask->nb[1] + (hq % mask->ne[2]) * mask->nb[2]) + b * 32;
+                    if (all_inf) {
+                        // -inf in f16 is 0xFC00; any other value in the 32 keys -> keep the block
+                        const int nk = (int) std::min<int64_t>(32, NK - b * 32);
+                        for (int j = 0; j < nk; ++j) if (mrow[r][j] != 0xFC00) { all_inf = false; break; }
+                    }
+                }
+                if (all_inf) continue;
+            }
+            const ggml_bf16_t * Kp = kpk(hk, b), * Vp = Kp + kblk;
+            _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
+            for (int64_t sk = 0; sk < KS; ++sk) {
+                _tile_loadd(2, Qb + sk * 32, DK * 2);
+                _tile_loadd(3, Qb + 16 * DK + sk * 32, DK * 2);
+                _tile_loadd(0, Kp + (sk * 2 + 0) * 512, 64);
+                _tile_loadd(1, Kp + (sk * 2 + 1) * 512, 64);
+                _tile_dpbf16ps(4, 2, 0);
+                _tile_dpbf16ps(5, 3, 0);
+                _tile_dpbf16ps(6, 2, 1);
+                _tile_dpbf16ps(7, 3, 1);
+            }
+            _tile_stored(4, S, 128);
+            _tile_stored(5, S + 16 * 32, 128);
+            _tile_stored(6, S + 16, 128);
+            _tile_stored(7, S + 16 * 32 + 16, 128);
+
+            const int nk = (int) std::min<int64_t>(32, NK - b * 32);
+            const __mmask16 km0 = nk >= 16 ? 0xFFFF : (__mmask16) ((1u << nk) - 1);
+            const __mmask16 km1 = nk >= 32 ? 0xFFFF : nk <= 16 ? 0 : (__mmask16) ((1u << (nk - 16)) - 1);
+            const __m512 ninf = _mm512_set1_ps(-INFINITY);
+            for (int r = 0; r < 32; ++r) {
+                __m512 s0 = _mm512_mask_mov_ps(ninf, km0, _mm512_loadu_ps(S + r * 32));
+                __m512 s1 = _mm512_mask_mov_ps(ninf, km1, _mm512_loadu_ps(S + r * 32 + 16));
+                if (mask && r < nq) {
+                    s0 = _mm512_add_ps(s0, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(km0, mrow[r])));
+                    s1 = _mm512_add_ps(s1, _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(km1, mrow[r] + 16)));
+                }
+                const float mx = _mm512_reduce_max_ps(_mm512_max_ps(s0, s1));
+                if (mx == -INFINITY) {
+                    _mm512_storeu_si512((__m512i *) (P + r * 32), _mm512_setzero_si512());
+                    continue;
+                }
+                const float mn = std::max(m[r], mx);
+                const float alpha = m[r] == -INFINITY ? 0.0f : expf(m[r] - mn);
+                const __m512 vmn = _mm512_set1_ps(mn), lo = _mm512_set1_ps(-88.0f);
+                const __m512 p0 = _mm512_mask_mov_ps(_mm512_setzero_ps(), _mm512_cmp_ps_mask(s0, ninf, _CMP_NEQ_OQ),
+                                                     ggml_v_expf(_mm512_max_ps(_mm512_sub_ps(s0, vmn), lo)));
+                const __m512 p1 = _mm512_mask_mov_ps(_mm512_setzero_ps(), _mm512_cmp_ps_mask(s1, ninf, _CMP_NEQ_OQ),
+                                                     ggml_v_expf(_mm512_max_ps(_mm512_sub_ps(s1, vmn), lo)));
+                l[r] = l[r] * alpha + _mm512_reduce_add_ps(_mm512_add_ps(p0, p1));
+                m[r] = mn;
+                if (alpha != 1.0f) {
+                    const __m512 va = _mm512_set1_ps(alpha);
+                    float * o = O + (size_t) r * DV;
+                    for (int64_t d = 0; d < DV; d += 16) _mm512_storeu_ps(o + d, _mm512_mul_ps(_mm512_loadu_ps(o + d), va));
+                }
+                _mm512_storeu_si512((__m512i *) (P + r * 32), (__m512i) _mm512_cvtne2ps_pbh(p1, p0));
+            }
+
+            _tile_loadd(2, P, 64);
+            _tile_loadd(3, P + 16 * 32, 64);
+            for (int64_t c = 0; c < DV; c += 32) {
+                _tile_loadd(4, O + c, DV * 4);
+                _tile_loadd(5, O + 16 * DV + c, DV * 4);
+                _tile_loadd(6, O + c + 16, DV * 4);
+                _tile_loadd(7, O + 16 * DV + c + 16, DV * 4);
+                _tile_loadd(0, Vp + (c / 16) * 512, 64);
+                _tile_loadd(1, Vp + (c / 16 + 1) * 512, 64);
+                _tile_dpbf16ps(4, 2, 0);
+                _tile_dpbf16ps(5, 3, 0);
+                _tile_dpbf16ps(6, 2, 1);
+                _tile_dpbf16ps(7, 3, 1);
+                _tile_stored(4, O + c, DV * 4);
+                _tile_stored(5, O + 16 * DV + c, DV * 4);
+                _tile_stored(6, O + c + 16, DV * 4);
+                _tile_stored(7, O + 16 * DV + c + 16, DV * 4);
+            }
+        }
+        for (int r = 0; r < nq; ++r) {
+            const __m512 inv = _mm512_set1_ps(l[r] == 0.0f ? 0.0f : 1.0f / l[r]);
+            float * out = (float *) ((char *) dst->data + (hq + (q0 + r) * dst->ne[1]) * dst->nb[1]);
+            const float * o = O + (size_t) r * DV;
+            for (int64_t d = 0; d < DV; d += 16) _mm512_storeu_ps(out + d, _mm512_mul_ps(_mm512_loadu_ps(o + d), inv));
+        }
+    }
+    return 1;
+}
+
 #endif // if defined(__AMX_INT8__) && defined(__AVX512VNNI__)
