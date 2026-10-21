@@ -2458,6 +2458,8 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
             // split K, with partial sums for up to 256 / strips slices
             const int64_t Mp = GGML_PAD(M, 32), nbc = dst->ne[0] / 32;
             size_t need = (size_t) Mp * K * sizeof(ggml_bf16_t);
+            // 2D-blocked path (amx_mm_bf16_2d): the whole weight dequantized to bf16 next to A
+            need = std::max(need, GGML_PAD(need, 64) + (size_t) dst->ne[0] * K * sizeof(ggml_bf16_t));
             if (nbc > 0 && nbc < 64) {
                 const int64_t ks = std::max<int64_t>(1, std::min<int64_t>(K / 32 / 4, 256 / nbc));
                 need = GGML_PAD(need, 64) + (size_t) ks * Mp * dst->ne[0] * sizeof(float);
@@ -2577,6 +2579,95 @@ static inline void amx_dequant_q8_0_tile_bf16(ggml_bf16_t * RESTRICT out, const 
     }
 }
 
+// prefill dense on AMX-BF16 with GEMM-style blocking: (1) all threads dequantize the whole weight once into a shared
+// bf16 buffer ([strip][2 tiles][KB][512]); (2) the output is split into an RG x CG grid of row x column blocks, one
+// per thread, and K is processed in chunks of 8 blocks (256), so the thread's A rows, B strips and C partial sums for a
+// chunk all stay in L2 and A and B are each read once. Used for M >= 32 when the weight fits GGML_AMX_BF16_2D_MB
+// (default 192) MiB. GGML_AMX_BF16_2D=0 disables (A/B: bf16_2d)
+static bool amx_mm_bf16_2d(const ggml_compute_params * params, struct ggml_tensor * dst, const ggml_bf16_t * A, int Mp) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const int M = dst->ne[1], N = dst->ne[0], K = src0->ne[0];
+    const int ldc = dst->nb[1] / sizeof(float);
+    const int KB = K / QK8_0, NBc = N / 32, MB = Mp / 32;
+    const int TILE_SIZE = get_tile_size<block_q8_0>();
+    const size_t a_bytes = GGML_PAD((size_t) Mp * K * sizeof(ggml_bf16_t), 64);
+    if (params->wsize < a_bytes + (size_t) N * K * sizeof(ggml_bf16_t)) return false;
+    ggml_bf16_t * Bsh = (ggml_bf16_t *) ((char *) params->wdata + a_bytes);
+    const size_t strip_elems = (size_t) 2 * KB * 512;
+
+    // (1) dequantize all strips
+    {
+        int ib, ie;
+        balance211(NBc * 2 * KB, params->nth, params->ith, ib, ie);
+        for (int i = ib; i < ie; ++i) {
+            const int cb = i / (2 * KB), t = (i / KB) % 2, kb = i % KB;
+            amx_dequant_q8_0_tile_bf16(Bsh + cb * strip_elems + ((size_t) t * KB + kb) * 512,
+                (const char *) src0->data + PACKED_INDEX(cb * 2 + t, kb, KB, TILE_SIZE));
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    // (2) thread grid: RG row groups x CG column groups, minimizing the bytes of A rows + B strips per thread
+    const int nth = params->nth;
+    int RG = 1, CG = nth;
+    {
+        double best = 1e30;
+        for (int rg = 1; rg <= nth; ++rg) {
+            if (nth % rg) continue;
+            const int cg = nth / rg;
+            if (rg > MB || cg > NBc) continue;
+            const double cost = (double) div_up(MB, rg) + (double) div_up(NBc, cg);
+            if (cost < best) { best = cost; RG = rg; CG = cg; }
+        }
+        if (RG * CG > nth || RG > MB || CG > NBc) { RG = std::min(MB, nth); CG = std::max(1, std::min(NBc, nth / RG)); }
+    }
+    const int ith = params->ith;
+    if (ith >= RG * CG) return true;
+    const int rg = ith / CG, cg = ith % CG;
+    const int mb0 = (int) ((int64_t) rg * MB / RG), mb1 = (int) ((int64_t) (rg + 1) * MB / RG);
+    const int cb0 = (int) ((int64_t) cg * NBc / CG), cb1 = (int) ((int64_t) (cg + 1) * NBc / CG);
+    const int nr = (mb1 - mb0) * 32, nc = (cb1 - cb0) * 32;
+    if (nr == 0 || nc == 0) return true;
+
+    amx_tile_config_bf16();
+    thread_local std::vector<float> Cb;  // [nr][nc] partial sums
+    if (Cb.size() < (size_t) nr * nc) Cb.resize((size_t) nr * nc);
+    memset(Cb.data(), 0, (size_t) nr * nc * sizeof(float));
+    constexpr int KC = 8;
+    for (int kc = 0; kc < KB; kc += KC) {
+        const int kce = std::min(KB, kc + KC);
+        for (int mb = mb0; mb < mb1; ++mb) {
+            const int r = mb * 32;
+            for (int cb = cb0; cb < cb1; ++cb) {
+                float * Cp = Cb.data() + (size_t) (r - mb0 * 32) * nc + (cb - cb0) * 32;
+                const ggml_bf16_t * B = Bsh + cb * strip_elems;
+                _tile_loadd(4, Cp, nc * sizeof(float));
+                _tile_loadd(5, Cp + 16 * nc, nc * sizeof(float));
+                _tile_loadd(6, Cp + 16, nc * sizeof(float));
+                _tile_loadd(7, Cp + 16 * nc + 16, nc * sizeof(float));
+                for (int kb = kc; kb < kce; ++kb) {
+                    _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
+                    _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
+                    _tile_loadd(0, B + (size_t) kb * 512, 64);
+                    _tile_loadd(1, B + ((size_t) KB + kb) * 512, 64);
+                    _tile_dpbf16ps(4, 2, 0);
+                    _tile_dpbf16ps(5, 3, 0);
+                    _tile_dpbf16ps(6, 2, 1);
+                    _tile_dpbf16ps(7, 3, 1);
+                }
+                _tile_stored(4, Cp, nc * sizeof(float));
+                _tile_stored(5, Cp + 16 * nc, nc * sizeof(float));
+                _tile_stored(6, Cp + 16, nc * sizeof(float));
+                _tile_stored(7, Cp + 16 * nc + 16, nc * sizeof(float));
+            }
+        }
+    }
+    for (int rr = 0; rr < nr && mb0 * 32 + rr < M; ++rr) {
+        memcpy((float *) dst->data + (size_t) (mb0 * 32 + rr) * ldc + cb0 * 32, Cb.data() + (size_t) rr * nc, (size_t) nc * sizeof(float));
+    }
+    return true;
+}
+
 static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor * dst) {
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -2606,6 +2697,14 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
         }
     }
     ggml_barrier(params->threadpool);
+
+    {
+        static const int env_2d = getenv("GGML_AMX_BF16_2D") ? atoi(getenv("GGML_AMX_BF16_2D")) : 1;
+        static const long max_mb = getenv("GGML_AMX_BF16_2D_MB") ? atol(getenv("GGML_AMX_BF16_2D_MB")) : 192;
+        if (ggml_cpu_ab_pick("bf16_2d", env_2d) && (long) ((size_t) N * K * 2 >> 20) <= max_mb && amx_mm_bf16_2d(params, dst, A, Mp)) {
+            return;
+        }
+    }
 
     const int NBc = N / 32, MB = Mp / 32;
 
@@ -2810,7 +2909,8 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
     // dequantized once per row chunk, and the int8 path is faster (ssm_out 6144 -> 2560: 0.74 vs 1.04 ms)
     static const int bf16_all = getenv("GGML_AMX_BF16_ALL") ? atoi(getenv("GGML_AMX_BF16_ALL")) : 0;
     if (dst->src[0]->type == GGML_TYPE_Q8_0 && dst->ne[1] >= bf16_min_m && dst->ne[2] == 1 && dst->ne[3] == 1 &&
-        dst->src[1]->type == GGML_TYPE_F32 && dst->ne[0] % 32 == 0 && (bf16_all || dst->ne[0] / 32 >= params->nth) &&
+        dst->src[1]->type == GGML_TYPE_F32 && dst->ne[0] % 32 == 0 &&
+        (bf16_all || dst->ne[0] / 32 >= params->nth || !getenv("GGML_AMX_BF16_2D") || atoi(getenv("GGML_AMX_BF16_2D")) != 0) &&
         ggml_cpu_ab_pick("bf16", bf16_env)) {
         amx_mm_bf16(params, dst);
         return;
