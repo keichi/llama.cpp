@@ -1367,10 +1367,24 @@ void convert_B_packed_format(void * RESTRICT packed_B, const TB * RESTRICT B, in
 template <typename TA, typename TB, typename TC, int BLOCK_M, int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni {};
 
+// software prefetch for the M=1 / small-M VNNI kernels: each column tile is a separate stream over K,
+// short (KB blocks) and restarted per work item, so hardware prefetchers barely ramp up.
+// GGML_AMX_PF = blocks ahead (0 = off)
+static int amx_pf_dist() {
+    static const int d = getenv("GGML_AMX_PF") ? atoi(getenv("GGML_AMX_PF")) : 0;
+    return d;
+}
+static inline void amx_prefetch(const char * p, int bytes) {
+    for (int o = 0; o < bytes; o += 64) {
+        _mm_prefetch(p + o, _MM_HINT_T0);
+    }
+}
+
 template <int BLOCK_M, int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLOCK_K> {
     static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc, int kb0 = 0, int kb1 = -1) {
 
+        const int pf = amx_pf_dist();
         constexpr int COLS = BLOCK_N / 16;
         const int TILE_SIZE = TILE_N * sizeof(block_q4_0);
 
@@ -1413,6 +1427,7 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLO
             // load b
             __m512i vsum = _mm512_setzero_si512();
             const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
+            if (pf) amx_prefetch(b_ptr + pf * TILE_SIZE, TILE_SIZE);
             for (int k = 0; k < 8; k += 2) {
                 __m512i bytes = _mm512_loadu_si512((const __m512i *)(b_ptr + k * 32));
                 __m512i vb0 = _mm512_and_si512(bytes, lowMask);
@@ -1508,6 +1523,7 @@ template <int BLOCK_M, int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni<block_q8_0, block_q8_0, float, BLOCK_M, BLOCK_N, BLOCK_K> {
     static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc, int kb0 = 0, int kb1 = -1) {
 
+        const int pf = amx_pf_dist();
         constexpr int COLS = BLOCK_N / 16;
         const int TILE_SIZE = TILE_N * sizeof(block_q8_0) + TILE_N * sizeof(int32_t);
 
@@ -1546,6 +1562,7 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q8_0, float, BLOCK_M, BLOCK_N, BLO
 
             // load b
             const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
+            if (pf) amx_prefetch(b_ptr + pf * TILE_SIZE, TILE_SIZE);
             for (int k = 0; k < 8; ++k) {
                 vb[k] = _mm512_loadu_si512((const __m512i *)(b_ptr + k * 64));
             }
@@ -1994,6 +2011,7 @@ template <int MR, int COLS>
 static void tinygemm_kernel_vnni_q8_0_mrows(int KB, int kb0, int kb1, const block_q8_0 * RESTRICT A,
                                            const char * RESTRICT B, float * RESTRICT C, int ldc) {
     const int TILE_SIZE = TILE_N * sizeof(block_q8_0) + TILE_N * sizeof(int32_t);
+    const int pf = amx_pf_dist();
     const __m512i off = _mm512_set1_epi8(static_cast<char>(0x80));
     __m512 vc[MR][COLS];
     for (int m = 0; m < MR; ++m) {
@@ -2008,6 +2026,7 @@ static void tinygemm_kernel_vnni_q8_0_mrows(int KB, int kb0, int kb1, const bloc
         }
         for (int c = 0; c < COLS; ++c) {
             const char * b_ptr = B + PACKED_INDEX(c, i, KB, TILE_SIZE);
+            if (pf) amx_prefetch(b_ptr + pf * TILE_SIZE, TILE_SIZE);
             __m512i vsum[MR];
             for (int m = 0; m < MR; ++m) {
                 vsum[m] = _mm512_setzero_si512();
