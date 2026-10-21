@@ -2680,6 +2680,15 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     GGML_ASSERT(params->wsize >= (size_t) Mp * K * sizeof(ggml_bf16_t));
     // GGML_AMX_BF16_DBG: bit 0 scalar dequant, bit 1 scalar product instead of tiles
     static const int dbg = getenv("GGML_AMX_BF16_DBG") ? atoi(getenv("GGML_AMX_BF16_DBG")) : 0;
+    // GGML_AMX_BF16_TIME=1: thread 0 / last thread print A conversion, barrier wait and the rest (us) per call
+    static const int tme = getenv("GGML_AMX_BF16_TIME") ? atoi(getenv("GGML_AMX_BF16_TIME")) : 0;
+    struct phase_timer {
+        int on, ith; int64_t t0, t1 = 0, t2 = 0; int K, N;
+        ~phase_timer() {
+            if (on) fprintf(stderr, "bf16time ith=%d K=%d N=%d conv %lld wait %lld rest %lld\n", ith, K, N,
+                (long long) (t1 - t0), (long long) (t2 - t1), (long long) (ggml_time_us() - t2));
+        }
+    } pt { tme && (params->ith == 0 || params->ith == params->nth - 1), params->ith, tme ? ggml_time_us() : 0, 0, 0, K, N };
 
     // A -> bf16 (padding rows zero)
     {
@@ -2696,7 +2705,9 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
             for (; k < K; ++k) a[k] = GGML_FP32_TO_BF16(x[k]);
         }
     }
+    if (pt.on) pt.t1 = ggml_time_us();
     ggml_barrier(params->threadpool);
+    if (pt.on) pt.t2 = ggml_time_us();
 
     {
         static const int env_2d = getenv("GGML_AMX_BF16_2D") ? atoi(getenv("GGML_AMX_BF16_2D")) : 0;  // measured slower (qkv 0.89 -> 1.22 ms)
