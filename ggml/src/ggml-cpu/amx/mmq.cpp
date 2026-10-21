@@ -4678,7 +4678,7 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
             _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
             // GGML_CPU_F32_AMX_PREC=1: one bf16 product (as SGLang's bf16 router) instead of 3 (hi/lo split)
             // GGML_CPU_F32_AMX_PREC=2: A hi x B + A lo x B (no B lo: bf16-exact weights, e.g. a bf16 checkpoint, have none)
-            static const int prec  = getenv("GGML_CPU_F32_AMX_PREC") ? atoi(getenv("GGML_CPU_F32_AMX_PREC")) : 3;
+            static const int prec  = getenv("GGML_CPU_F32_AMX_PREC") ? atoi(getenv("GGML_CPU_F32_AMX_PREC")) : 2;  // the router weights are bf16-exact: KLD equal to 3
             static const int prec1 = prec == 1;
             for (int64_t kb = 0; kb < KB; ++kb) {
                 _tile_loadd(2, ah0 + (size_t) r * K + kb * 32, K * 2);
