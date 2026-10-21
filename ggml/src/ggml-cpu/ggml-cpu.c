@@ -1335,6 +1335,35 @@ void ggml_compute_forward_mul_mat(
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
 
+    // skinny weights (few output columns, e.g. qwen4exp hc inject [10240 -> 4]) with many rows (prefill): the generic
+    // path quantizes all of src1 for a handful of dot products per row. Dequantize the few weight rows to f32 instead
+    // and use f32 dots. GGML_CPU_SKINNY=0 disables (A/B: skinny)
+    {
+        static int skinny_env = -1;
+        if (skinny_env < 0) { const char * e = getenv("GGML_CPU_SKINNY"); skinny_env = e ? atoi(e) : 1; }
+        const ggml_to_float_t to_float = ggml_get_type_traits(src0->type)->to_float;
+        if (ne01 <= 16 && ne11 >= 16 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && src1->type == GGML_TYPE_F32 &&
+            (to_float || src0->type == GGML_TYPE_F32) && params->wsize >= (size_t) ne01 * ne00 * sizeof(float) &&
+            ggml_cpu_ab_pick("skinny", skinny_env)) {
+            float * w = (float *) params->wdata;
+            for (int64_t n = ith; n < ne01; n += nth) {
+                const char * row = (const char *) src0->data + n * nb01;
+                if (src0->type == GGML_TYPE_F32) memcpy(w + n * ne00, row, ne00 * sizeof(float));
+                else to_float(row, w + n * ne00, ne00);
+            }
+            ggml_barrier(params->threadpool);
+            const int64_t dr = (ne11 + nth - 1) / nth, m0 = dr * ith, m1 = MIN(m0 + dr, ne11);
+            for (int64_t m = m0; m < m1; m++) {
+                const float * x = (const float *) ((const char *) src1->data + m * nb11);
+                float * y = (float *) ((char *) dst->data + m * nb1);
+                for (int64_t n = 0; n < ne01; n++) {
+                    ggml_vec_dot_f32(ne00, y + n, 0, w + n * ne00, 0, x, 0, 1);
+                }
+            }
+            return;
+        }
+    }
+
     // TODO: extract to "extra_op"
 #if GGML_USE_LLAMAFILE
     // broadcast factors
