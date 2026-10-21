@@ -3988,9 +3988,16 @@ static bool amx_mmid_rows(const ggml_compute_params * params, struct ggml_tensor
             if (begin >= end) return;
             alignas(64) float cg[32 * 32], cu[32 * 32];
             int e = (int) (std::upper_bound(items, items + E + 1, (int64_t) begin) - items) - 1;
+            // column block outer, row block inner (GGML_AMX_MMID_NB_OUTER=1, default): a thread runs all row blocks of an
+            // expert with each weight block it loads, so a weight block is read once instead of once per row block
+            // owner (weights come from memory: ~26 MB per thread per layer at pp2048). A/B: mmidnb
+            static const int nbo_env = getenv("GGML_AMX_MMID_NB_OUTER") ? atoi(getenv("GGML_AMX_MMID_NB_OUTER")) : 1;
+            const bool nbo = ggml_cpu_ab_pick("mmidnb", nbo_env) != 0;
             for (int i = begin; i < end; ++i) {
                 while (items[e + 1] <= i) ++e;
-                const int mb = (int) (i - items[e]) / NB, nb = (int) (i - items[e]) % NB;
+                const int mbe = div_up(counts[e], 32);
+                const int mb = nbo ? (int) (i - items[e]) % mbe : (int) (i - items[e]) / NB;
+                const int nb = nbo ? (int) (i - items[e]) / mbe : (int) (i - items[e]) % NB;
                 const int r0 = offs[e] + mb * 32, mr = std::min(32, offs[e + 1] - r0);
                 const char * A = qa + (size_t) r0 * row_size_A;
                 auto run = [&](int w, float * C) {
