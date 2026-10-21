@@ -4105,7 +4105,7 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
 // GGML_CPU_F32_AMX=0 disables (A/B: f32amx)
 static bool amx_mm_f32_ok(const struct ggml_tensor * dst) {
     const struct ggml_tensor * a = dst->src[0], * b = dst->src[1];
-    static const int env = getenv("GGML_CPU_F32_AMX") ? atoi(getenv("GGML_CPU_F32_AMX")) : 1;
+    static const int env = getenv("GGML_CPU_F32_AMX") ? atoi(getenv("GGML_CPU_F32_AMX")) : 0;  // measured slower (router 2560x512x512: 384 -> 663 us)
     return env && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 && a->ne[0] % 32 == 0 && a->ne[1] % 32 == 0 &&
         b->ne[1] >= 32 && a->nb[0] == 4 && b->nb[0] == 4 && dst->nb[0] == 4;
