@@ -579,6 +579,7 @@ static _Thread_local int ggml_cpu_solo = 0;
 // ggml_cpu_grp selects the barrier: 0 = whole pool (default path), 1 = group A only, 2 = all threads (group mode)
 static _Thread_local int ggml_cpu_grp = 0;
 static int ggml_cpu_grp_a = -1;
+static int ggml_cpu_grp_now = 0, ggml_cpu_elide_now = 0;  // per graph (A/B may switch them)
 struct ggml_cpu_gbar { _Alignas(64) atomic_int count; _Alignas(64) atomic_int phase; };
 static struct ggml_cpu_gbar ggml_cpu_gbar[2];
 static void ggml_cpu_gbarrier(struct ggml_cpu_gbar * b, int n) {
@@ -600,7 +601,7 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     }
     if (ggml_cpu_grp) {
         const int nt = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
-        ggml_cpu_gbarrier(&ggml_cpu_gbar[ggml_cpu_grp - 1], ggml_cpu_grp == 1 ? ggml_cpu_grp_a : nt);
+        ggml_cpu_gbarrier(&ggml_cpu_gbar[ggml_cpu_grp - 1], ggml_cpu_grp == 1 ? ggml_cpu_grp_now : nt);
         return;
     }
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
@@ -3281,6 +3282,23 @@ static void ggml_cpu_elide_prepare(const struct ggml_cgraph * g) {
 
 // big = weight-streaming matmuls worth more threads (GGML_CPU_BIG_BYTES, default 8 MiB read per call)
 static long ggml_cpu_big_bytes = -1;
+
+// in-process A/B: with GGML_CPU_AB=<feature> the feature is off / on for alternate graphs of >= 1000 nodes
+// (decode steps share one model load, so memory placement is the same for both), mean wall time per state at exit.
+// features: mmid_fast (AMX MUL_MAT_ID few-row path), group (GGML_CPU_GROUP_A), elide (GGML_CPU_ELIDE=1)
+static const char * ggml_cpu_ab_feat = NULL;
+static int    ggml_cpu_ab_state = 0, ggml_cpu_ab_init = 0;
+static double ggml_cpu_ab_t[2];
+static long   ggml_cpu_ab_n[2];
+int ggml_cpu_ab_pick(const char * feature, int dflt) {
+    return ggml_cpu_ab_feat && strcmp(feature, ggml_cpu_ab_feat) == 0 ? ggml_cpu_ab_state : dflt;
+}
+static void ggml_cpu_ab_dump(void) {
+    const double m0 = ggml_cpu_ab_n[0] ? 1e3 * ggml_cpu_ab_t[0] / ggml_cpu_ab_n[0] : 0, m1 = ggml_cpu_ab_n[1] ? 1e3 * ggml_cpu_ab_t[1] / ggml_cpu_ab_n[1] : 0;
+    fprintf(stderr, "ggml_cpu_ab %s: off n=%ld %.3f ms | on n=%ld %.3f ms | on/off %.4f\n", ggml_cpu_ab_feat,
+            ggml_cpu_ab_n[0], m0, ggml_cpu_ab_n[1], m1, m0 > 0 ? m1 / m0 : 0);
+}
+
 static bool ggml_cpu_node_big(const struct ggml_tensor * n) {
     if (n->op == GGML_OP_MUL_MAT) {
         return ggml_nbytes(n->src[0]) >= (size_t) ggml_cpu_big_bytes;
@@ -3304,7 +3322,7 @@ static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct 
     struct ggml_threadpool * tp = state->threadpool;
     const struct ggml_cgraph * cgraph = tp->cgraph;
     const struct ggml_cplan  * cplan  = tp->cplan;
-    const int nth = params.nth, A = ggml_cpu_grp_a, ith = state->ith;
+    const int nth = params.nth, A = ggml_cpu_grp_now, ith = state->ith;
     const bool in_a = ith < A;
 
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
@@ -3396,7 +3414,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
-    if (ggml_cpu_grp_a > 0 && ggml_cpu_grp_a < params.nth) {
+    if (ggml_cpu_grp_now > 0 && ggml_cpu_grp_now < params.nth) {
         ggml_graph_compute_groups(state, params);
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
         ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
@@ -3467,7 +3485,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (node_n + 1 < cgraph->n_nodes) {
             // at most one elided barrier in a row: the node after next is checked against nothing
-            if (ggml_cpu_elide && n_fused == 0 && !elided && params.nth > 1 && ggml_cpu_elide_map[node_n]) {
+            if (ggml_cpu_elide_now && n_fused == 0 && !elided && params.nth > 1 && ggml_cpu_elide_map[node_n]) {
                 elided = 1;
             } else {
                 elided = 0;
@@ -3741,7 +3759,16 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     if (ggml_cpu_elide < 0) { const char * e = getenv("GGML_CPU_ELIDE"); ggml_cpu_elide = e ? atoi(e) : 0; }
     if (ggml_cpu_grp_a < 0) { const char * e = getenv("GGML_CPU_GROUP_A"); ggml_cpu_grp_a = e ? atoi(e) : 0; }
     if (ggml_cpu_big_bytes < 0) { const char * e = getenv("GGML_CPU_BIG_BYTES"); ggml_cpu_big_bytes = e ? atol(e) : 8l << 20; }
-    if (ggml_cpu_elide) ggml_cpu_elide_prepare(cgraph);
+    if (!ggml_cpu_ab_init) {
+        ggml_cpu_ab_init = 1;
+        ggml_cpu_ab_feat = getenv("GGML_CPU_AB");
+        if (ggml_cpu_ab_feat) atexit(ggml_cpu_ab_dump);
+    }
+    const bool ab_count = ggml_cpu_ab_feat && cgraph->n_nodes >= 1000;
+    const double ab_t0 = ab_count ? opprof_now() : 0;
+    ggml_cpu_grp_now   = ggml_cpu_ab_pick("group", 1) ? ggml_cpu_grp_a : 0;
+    ggml_cpu_elide_now = ggml_cpu_ab_pick("elide", ggml_cpu_elide);
+    if (ggml_cpu_elide_now) ggml_cpu_elide_prepare(cgraph);
     if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") != NULL; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); } }
     ggml_cpu_init();
 
@@ -3814,6 +3841,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     if (disposable_threadpool) {
         ggml_threadpool_free(threadpool);
+    }
+
+    if (ab_count) {
+        ggml_cpu_ab_t[ggml_cpu_ab_state] += opprof_now() - ab_t0;
+        ggml_cpu_ab_n[ggml_cpu_ab_state]++;
+        ggml_cpu_ab_state ^= 1;
     }
 
     return ret;

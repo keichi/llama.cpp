@@ -2725,7 +2725,7 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
         // few rows (decode, MTP verify): every thread builds the tiny layout itself, quantizes only the rows of
         // its own items and writes dst directly -> no barriers inside the op. GGML_AMX_MMID_FAST=0 disables
         static const bool fast_on = !getenv("GGML_AMX_MMID_FAST") || atoi(getenv("GGML_AMX_MMID_FAST")) != 0;
-        if (fast_on && R <= 64 && N % 16 == 0) {
+        if (ggml_cpu_ab_pick("mmid_fast", fast_on) && R <= 64 && N % 16 == 0) {
             int32_t ue[64], um[64], urow[64][4];
             int nu = 0;
             bool ok = true;

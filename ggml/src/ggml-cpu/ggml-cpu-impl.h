@@ -532,6 +532,9 @@ static __m256 __lasx_xvreplfr2vr_s(const float val) {
 // TODO: move to ggml-threading
 void ggml_barrier(struct ggml_threadpool * tp);
 
+// in-process A/B (GGML_CPU_AB=<feature>): 0/1 on alternate decode-sized graph computes, see ggml-cpu.c
+int ggml_cpu_ab_pick(const char * feature, int dflt);
+
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
 int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
 
