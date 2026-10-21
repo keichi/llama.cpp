@@ -4236,8 +4236,23 @@ static void ggml_compute_forward_rms_norm_f32(
                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
                 ggml_float sum = 0.0;
-                // worth switching to explicit SIMD?
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
+                int64_t i00 = 0;
+#if defined(__AVX512F__)
+                // sum of squares in double on 8 lanes (the scalar double loop does not vectorize);
+                // GGML_CPU_RMS_VEC=0 keeps the scalar loop (A/B: rmsvec)
+                static const int rms_vec = getenv("GGML_CPU_RMS_VEC") ? atoi(getenv("GGML_CPU_RMS_VEC")) : 1;
+                if (ggml_cpu_ab_pick("rmsvec", rms_vec)) {
+                    __m512d acc0 = _mm512_setzero_pd(), acc1 = _mm512_setzero_pd();
+                    for (; i00 + 16 <= ne00; i00 += 16) {
+                        const __m512 v = _mm512_loadu_ps(x + i00);
+                        const __m512 v2 = _mm512_mul_ps(v, v);
+                        acc0 = _mm512_add_pd(acc0, _mm512_cvtps_pd(_mm512_castps512_ps256(v2)));
+                        acc1 = _mm512_add_pd(acc1, _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v2), 1))));
+                    }
+                    sum = _mm512_reduce_add_pd(_mm512_add_pd(acc0, acc1));
+                }
+#endif
+                for (; i00 < ne00; i00++) {
                     sum += (ggml_float)(x[i00] * x[i00]);
                 }
 
