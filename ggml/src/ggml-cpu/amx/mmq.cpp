@@ -2415,6 +2415,8 @@ static amx_mmid_layout amx_mmid_get_layout(const struct ggml_tensor * dst, size_
     L.qa     = 0;
     L.c      = GGML_PAD(L.qa     + R * row_size_A,       64);
     L.counts = GGML_PAD(L.c      + R * N * sizeof(float), 64);
+    // the bf16 prefill path (amx_mmid_bf16) keeps its bf16 rows (+32 padding rows) at offset 0
+    L.counts = std::max(L.counts, (size_t) GGML_PAD((R + 32) * (size_t) dst->src[0]->ne[0] * sizeof(ggml_bf16_t), 64));
     L.offs   = GGML_PAD(L.counts + E * sizeof(int32_t),   64);
     L.rows   = GGML_PAD(L.offs   + (E + 1) * sizeof(int32_t), 64);
     L.items  = GGML_PAD(L.rows   + R * sizeof(int32_t),   64);
@@ -3243,7 +3245,128 @@ extern "C" void ggml_cpu_amx_siblings(const struct ggml_compute_params * params,
     }
 }
 
+// MUL_MAT_ID prefill on AMX-BF16 (see amx_mm_bf16): rows grouped by expert and converted to bf16, one work item per
+// (expert, 32-column strip) dequantizes that strip of the expert once and runs all its rows; results go straight
+// to dst[:, slot, token] (no scatter pass). Q8_0 experts only.
+static void amx_mmid_bf16(const ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const struct ggml_tensor * ids  = dst->src[2];
+    const int K = src0->ne[0], N = src0->ne[1], E = src0->ne[2];
+    const int n_used = ids->ne[0], n_tok = ids->ne[1], R = n_used * n_tok;
+    const int KB = K / QK8_0;
+    const int TILE_SIZE = get_tile_size<block_q8_0>();
+    const size_t packed_size = (size_t) N * get_row_size<block_q8_0, QK8_0>(K);
+    const int NBc = N / 32;
+
+    const amx_mmid_layout L = amx_mmid_get_layout(dst, KB * sizeof(block_q8_0));
+    char * wdata = (char *) params->wdata;
+    ggml_bf16_t * A  = (ggml_bf16_t *) wdata;
+    int32_t * counts = (int32_t *) (wdata + L.counts);
+    int32_t * offs   = (int32_t *) (wdata + L.offs);
+    int32_t * rows   = (int32_t *) (wdata + L.rows);
+    int64_t * items  = (int64_t *) (wdata + L.items);
+    GGML_ASSERT(params->wsize >= L.total);
+
+    if (params->ith == 0) {
+        memset(counts, 0, E * sizeof(int32_t));
+        for (int t = 0; t < n_tok; ++t) {
+            const int32_t * id = (const int32_t *) ((const char *) ids->data + t * ids->nb[1]);
+            for (int s = 0; s < n_used; ++s) {
+                GGML_ASSERT(id[s] >= 0 && id[s] < E);
+                counts[id[s]]++;
+            }
+        }
+        offs[0] = 0;
+        items[0] = 0;
+        for (int e = 0; e < E; ++e) {
+            offs[e + 1]  = offs[e] + counts[e];
+            items[e + 1] = items[e] + (counts[e] ? NBc : 0);
+        }
+        std::vector<int32_t> cur(offs, offs + E);
+        for (int t = 0; t < n_tok; ++t) {
+            const int32_t * id = (const int32_t *) ((const char *) ids->data + t * ids->nb[1]);
+            for (int s = 0; s < n_used; ++s) {
+                rows[cur[id[s]]++] = t * n_used + s;
+            }
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    // rows in expert order -> bf16 (plus 32 zero rows so tile loads past an expert's last row stay in bounds)
+    {
+        int rb, re;
+        balance211(R + 32, params->nth, params->ith, rb, re);
+        for (int r = rb; r < re; ++r) {
+            ggml_bf16_t * a = A + (size_t) r * K;
+            if (r >= R) { memset(a, 0, K * sizeof(ggml_bf16_t)); continue; }
+            const int t = rows[r] / n_used, s = rows[r] % n_used;
+            const float * x = (const float *) ((const char *) src1->data + (s % src1->ne[1]) * src1->nb[1] + t * src1->nb[2]);
+            int k = 0;
+            for (; k + 32 <= K; k += 32) {
+                _mm512_storeu_si512((__m512i *) (a + k), (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(x + k + 16), _mm512_loadu_ps(x + k)));
+            }
+            for (; k < K; ++k) a[k] = GGML_FP32_TO_BF16(x[k]);
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    int ib, ie;
+    balance211((int) items[E], params->nth, params->ith, ib, ie);
+    if (ib >= ie) return;
+    amx_tile_config_bf16();
+    thread_local std::vector<ggml_bf16_t> Bt;
+    if (Bt.size() < (size_t) 2 * KB * 512) Bt.resize((size_t) 2 * KB * 512);
+    alignas(64) float ctmp[32 * 32];
+    int e = (int) (std::upper_bound(items, items + E + 1, (int64_t) ib) - items) - 1;
+    for (int i = ib; i < ie; ++i) {
+        while (items[e + 1] <= i) ++e;
+        const int cb = (int) (i - items[e]);
+        const char * W = (const char *) src0->data + e * packed_size;
+        for (int t = 0; t < 2; ++t) {
+            for (int kb = 0; kb < KB; ++kb) {
+                amx_dequant_q8_0_tile_bf16(Bt.data() + ((size_t) t * KB + kb) * 512, W + PACKED_INDEX(cb * 2 + t, kb, KB, TILE_SIZE));
+            }
+        }
+        for (int r = offs[e]; r < offs[e + 1]; r += 32) {
+            const int nr = std::min(32, offs[e + 1] - r);
+            _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
+            for (int kb = 0; kb < KB; ++kb) {
+                _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
+                _tile_loadd(0, Bt.data() + (size_t) kb * 512, 64);
+                _tile_loadd(1, Bt.data() + ((size_t) KB + kb) * 512, 64);
+                _tile_dpbf16ps(4, 2, 0);
+                _tile_dpbf16ps(6, 2, 1);
+                if (nr > 16) {
+                    _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
+                    _tile_dpbf16ps(5, 3, 0);
+                    _tile_dpbf16ps(7, 3, 1);
+                }
+            }
+            _tile_stored(4, ctmp, 32 * sizeof(float));
+            _tile_stored(6, ctmp + 16, 32 * sizeof(float));
+            if (nr > 16) {
+                _tile_stored(5, ctmp + 16 * 32, 32 * sizeof(float));
+                _tile_stored(7, ctmp + 16 * 32 + 16, 32 * sizeof(float));
+            }
+            for (int rr = 0; rr < nr; ++rr) {
+                const int t = rows[r + rr] / n_used, s = rows[r + rr] % n_used;
+                memcpy((float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]) + cb * 32, ctmp + rr * 32, 32 * sizeof(float));
+            }
+        }
+    }
+}
+
 void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml_tensor * dst) {
+    {
+        static const int bf16_env   = getenv("GGML_AMX_BF16") ? atoi(getenv("GGML_AMX_BF16")) : 0;
+        static const int bf16_min_t = getenv("GGML_AMX_BF16_MIN_M") ? atoi(getenv("GGML_AMX_BF16_MIN_M")) : 32;
+        if (dst->src[0]->type == GGML_TYPE_Q8_0 && dst->src[2]->ne[1] >= bf16_min_t && dst->src[1]->type == GGML_TYPE_F32 &&
+            dst->src[0]->ne[1] % 32 == 0 && ggml_cpu_ab_pick("bf16", bf16_env)) {
+            amx_mmid_bf16(params, dst);
+            return;
+        }
+    }
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids  = dst->src[2];
