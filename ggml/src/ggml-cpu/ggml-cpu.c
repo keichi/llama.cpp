@@ -3100,6 +3100,7 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t K   = ggml_get_op_params_i32(node, 0);
                         const int64_t per_thread = S_v + (K > 1 ? S_v * S_v : 0);
                         cur = per_thread * sizeof(float) * n_tasks;
+                        cur = MAX(cur, ggml_cpu_gdn_chunk_wsize(node, n_tasks));
                     } break;
                 case GGML_OP_COUNT:
                     {

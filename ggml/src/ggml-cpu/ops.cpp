@@ -11600,10 +11600,165 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 }
 
 
+// chunked GATED_DELTA_NET for prefill (scalar gate, S_v % 16 == 0): with G_r the cumulative log decay inside a
+// chunk of C tokens, gamma_r = exp(G_r), S0 the state before the chunk (S[i][j], i over k, j over v):
+//   D_r = beta_r (v_r - gamma_r S0^T k_r) - sum_{s<r} L[r][s] D_s,     L[r][s] = beta_r exp(G_r - G_s) (k_r . k_s)
+//   o_r = scale (gamma_r S0^T q_r + sum_{s<=r} M[r][s] D_s),           M[r][s] = exp(G_r - G_s) (q_r . k_s)
+//   S   = gamma_{C-1} S0 + sum_s exp(G_{C-1} - G_s) k_s D_s^T
+// which is the token recurrence S_r = exp(g_r) S_{r-1} + k_r d_r^T rearranged. Phase 1 (all (head, chunk) in
+// parallel) builds L, M, gamma and the decayed k; phase 2 runs each (head, 16 v columns) through the chunks in order
+// with its state block in [i][16] layout. Tokens left over (fewer than a chunk, or the last K that keep state
+// snapshots) run the recurrence. f32 throughout. GGML_CPU_GDN_CHUNK=0 disables (A/B: gdnchunk)
+static constexpr int GDN_C = 64;
+
+size_t ggml_cpu_gdn_chunk_wsize(const ggml_tensor * dst, int nth) {
+    const ggml_tensor * v = dst->src[2];
+    const int64_t S_v = v->ne[0], H = v->ne[1], T = v->ne[2], NS = v->ne[3];
+    const int64_t nch = T / GDN_C;
+    if (nch < 2 || S_v % 16 || S_v > 256 || dst->src[3]->ne[0] != 1) return 0;
+    const size_t per_chunk = (size_t) 2 * GDN_C * GDN_C + GDN_C + (size_t) GDN_C * S_v;
+    const size_t per_thread = (size_t) S_v * 16 + (size_t) 4 * GDN_C * 16 + 64;
+    return (NS * H * nch * per_chunk + (size_t) nth * per_thread) * sizeof(float) + 256;
+}
+
+static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src_q = dst->src[0], * src_k = dst->src[1], * src_v = dst->src[2];
+    const ggml_tensor * src_g = dst->src[3], * src_b = dst->src[4], * src_s = dst->src[5];
+    const int64_t S_v = src_v->ne[0], H = src_v->ne[1], T = src_v->ne[2], NS = src_v->ne[3];
+    const int64_t K = ggml_get_op_params_i32(dst, 0);
+    static const int env = getenv("GGML_CPU_GDN_CHUNK") ? atoi(getenv("GGML_CPU_GDN_CHUNK")) : 1;
+    if (!ggml_cpu_ab_pick("gdnchunk", env) || src_g->ne[0] != 1 || S_v % 16 || S_v > 256) return false;
+    // tokens whose states are kept as snapshots (and a partial chunk) run the recurrence
+    const int64_t Tc = std::max<int64_t>(0, (T - (K - 1)) / GDN_C * GDN_C);
+    const int64_t nch = Tc / GDN_C;
+    if (nch < 2 || params->wsize < ggml_cpu_gdn_chunk_wsize(dst, params->nth)) return false;
+    if (src_q->nb[0] != sizeof(float) || src_k->nb[0] != sizeof(float) || src_v->nb[0] != sizeof(float)) return false;
+
+    const int64_t D = S_v, C = GDN_C;
+    const int64_t neq1 = src_q->ne[1], nek1 = src_k->ne[1];
+    const int64_t rq3 = NS / src_q->ne[3], rk3 = NS / src_k->ne[3];
+    const float scale = 1.0f / sqrtf((float) D);
+    const size_t per_chunk = (size_t) 2 * C * C + C + (size_t) C * D;
+    float * wbase = (float *) GGML_PAD((uintptr_t) params->wdata, 64);
+    float * pthread = wbase + NS * H * nch * per_chunk;
+    const size_t per_thread = (size_t) D * 16 + (size_t) 4 * C * 16 + 64;
+    auto qrow = [&](int64_t sq, int64_t h, int64_t t) { return (const float *) ((const char *) src_q->data + (sq / rq3) * src_q->nb[3] + t * src_q->nb[2] + (h % neq1) * src_q->nb[1]); };
+    auto krow = [&](int64_t sq, int64_t h, int64_t t) { return (const float *) ((const char *) src_k->data + (sq / rk3) * src_k->nb[3] + t * src_k->nb[2] + (h % nek1) * src_k->nb[1]); };
+    auto vrow = [&](int64_t sq, int64_t h, int64_t t) { return (const float *) ((const char *) src_v->data + sq * src_v->nb[3] + t * src_v->nb[2] + h * src_v->nb[1]); };
+    auto gval = [&](int64_t sq, int64_t h, int64_t t) { return *(const float *) ((const char *) src_g->data + sq * src_g->nb[3] + t * src_g->nb[2] + h * src_g->nb[1]); };
+    auto bval = [&](int64_t sq, int64_t h, int64_t t) { return *(const float *) ((const char *) src_b->data + sq * src_b->nb[3] + t * src_b->nb[2] + h * src_b->nb[1]); };
+    auto dot = [&](const float * a, const float * b) {
+        __m512 acc = _mm512_setzero_ps();
+        for (int64_t i = 0; i < D; i += 16) acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc);
+        return _mm512_reduce_add_ps(acc);
+    };
+
+    // phase 1: per (seq, head, chunk)
+    {
+        const int64_t n1 = NS * H * nch;
+        const int64_t dr = (n1 + params->nth - 1) / params->nth, a0 = std::min(n1, dr * params->ith), a1 = std::min(n1, a0 + dr);
+        for (int64_t it = a0; it < a1; ++it) {
+            const int64_t sq = it / (H * nch), h = (it / nch) % H, c = it % nch, t0 = c * C;
+            float * L = wbase + it * per_chunk, * Mq = L + C * C, * gam = Mq + C * C, * Kt = gam + C;
+            float G[GDN_C];
+            float acc = 0.0f;
+            for (int64_t r = 0; r < C; ++r) { acc += gval(sq, h, t0 + r); G[r] = acc; gam[r] = expf(acc); }
+            for (int64_t r = 0; r < C; ++r) {
+                const float * kr = krow(sq, h, t0 + r), * qr = qrow(sq, h, t0 + r);
+                const float br = bval(sq, h, t0 + r);
+                for (int64_t s2 = 0; s2 < C; ++s2) {
+                    if (s2 > r) { L[r * C + s2] = 0.0f; Mq[r * C + s2] = 0.0f; continue; }
+                    const float * ks = krow(sq, h, t0 + s2);
+                    const float e = expf(G[r] - G[s2]);
+                    Mq[r * C + s2] = e * dot(qr, ks);
+                    L[r * C + s2] = s2 < r ? br * e * dot(kr, ks) : 0.0f;
+                }
+                const __m512 ed = _mm512_set1_ps(expf(G[C - 1] - G[r]));
+                for (int64_t i = 0; i < D; i += 16) _mm512_storeu_ps(Kt + r * D + i, _mm512_mul_ps(ed, _mm512_loadu_ps(kr + i)));
+            }
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    // phase 2: per (seq, head, 16 v columns)
+    const int64_t nj = D / 16, n2 = NS * H * nj;
+    const int64_t dr = (n2 + params->nth - 1) / params->nth, b0 = std::min(n2, dr * params->ith), b1 = std::min(n2, b0 + dr);
+    float * Sb = pthread + params->ith * per_thread;          // [D][16]
+    float * Wq = Sb + D * 16, * Qs = Wq + C * 16, * Dm = Qs + C * 16;  // [C][16] each
+    const int64_t state_seq_stride = src_s->nb[3] / sizeof(float);
+    const int64_t attn_elems = S_v * H * T * NS, snap = S_v * S_v * H * NS;
+    float * attn = (float *) dst->data, * sout = (float *) dst->data + attn_elems;
+    for (int64_t it = b0; it < b1; ++it) {
+        const int64_t sq = it / (H * nj), h = (it / nj) % H, j0 = (it % nj) * 16;
+        const float * sin = (const float *) src_s->data + sq * state_seq_stride + h * D * D;
+        for (int64_t i = 0; i < D; ++i) for (int jj = 0; jj < 16; ++jj) Sb[i * 16 + jj] = sin[(j0 + jj) * D + i];
+        for (int64_t c = 0; c < nch; ++c) {
+            const int64_t t0 = c * C;
+            const float * L = wbase + ((sq * H + h) * nch + c) * per_chunk, * Mq = L + C * C, * gam = Mq + C * C, * Kt = gam + C;
+            for (int64_t r = 0; r < C; ++r) {
+                const float * kr = krow(sq, h, t0 + r), * qr = qrow(sq, h, t0 + r);
+                __m512 wk = _mm512_setzero_ps(), wq = _mm512_setzero_ps();
+                for (int64_t i = 0; i < D; ++i) {
+                    const __m512 srow = _mm512_loadu_ps(Sb + i * 16);
+                    wk = _mm512_fmadd_ps(_mm512_set1_ps(kr[i]), srow, wk);
+                    wq = _mm512_fmadd_ps(_mm512_set1_ps(qr[i]), srow, wq);
+                }
+                _mm512_storeu_ps(Qs + r * 16, wq);
+                const __m512 g = _mm512_set1_ps(gam[r]);
+                __m512 d = _mm512_mul_ps(_mm512_set1_ps(bval(sq, h, t0 + r)),
+                    _mm512_sub_ps(_mm512_loadu_ps(vrow(sq, h, t0 + r) + j0), _mm512_mul_ps(g, wk)));
+                for (int64_t s2 = 0; s2 < r; ++s2) d = _mm512_fnmadd_ps(_mm512_set1_ps(L[r * C + s2]), _mm512_loadu_ps(Dm + s2 * 16), d);
+                _mm512_storeu_ps(Dm + r * 16, d);
+                __m512 o = _mm512_mul_ps(g, wq);
+                for (int64_t s2 = 0; s2 <= r; ++s2) o = _mm512_fmadd_ps(_mm512_set1_ps(Mq[r * C + s2]), _mm512_loadu_ps(Dm + s2 * 16), o);
+                _mm512_storeu_ps(attn + ((sq * T + t0 + r) * H + h) * D + j0, _mm512_mul_ps(_mm512_set1_ps(scale), o));
+            }
+            const __m512 gc = _mm512_set1_ps(gam[C - 1]);
+            for (int64_t i = 0; i < D; ++i) {
+                __m512 srow = _mm512_mul_ps(gc, _mm512_loadu_ps(Sb + i * 16));
+                for (int64_t s2 = 0; s2 < C; ++s2) srow = _mm512_fmadd_ps(_mm512_set1_ps(Kt[s2 * D + i]), _mm512_loadu_ps(Dm + s2 * 16), srow);
+                _mm512_storeu_ps(Sb + i * 16, srow);
+            }
+        }
+        // remaining tokens one by one, with state snapshots for the last K (slot s = state after token T-1-s)
+        auto store_state = [&](int64_t slot) {
+            float * so = sout + slot * snap + (sq * H + h) * D * D;
+            for (int64_t i = 0; i < D; ++i) for (int jj = 0; jj < 16; ++jj) so[(j0 + jj) * D + i] = Sb[i * 16 + jj];
+        };
+        if (T - Tc < K) store_state(T - Tc);  // the state after the last chunk
+        for (int64_t t = Tc; t < T; ++t) {
+            const float * kr = krow(sq, h, t), * qr = qrow(sq, h, t);
+            const float al = expf(gval(sq, h, t)), be = bval(sq, h, t);
+            __m512 wk = _mm512_setzero_ps(), wq = _mm512_setzero_ps();
+            for (int64_t i = 0; i < D; ++i) {
+                const __m512 srow = _mm512_loadu_ps(Sb + i * 16);
+                wk = _mm512_fmadd_ps(_mm512_set1_ps(kr[i]), srow, wk);
+                wq = _mm512_fmadd_ps(_mm512_set1_ps(qr[i]), srow, wq);
+            }
+            const __m512 va = _mm512_set1_ps(al);
+            const __m512 d = _mm512_mul_ps(_mm512_set1_ps(be), _mm512_sub_ps(_mm512_loadu_ps(vrow(sq, h, t) + j0), _mm512_mul_ps(va, wk)));
+            const float kq = dot(kr, qr);
+            _mm512_storeu_ps(attn + ((sq * T + t) * H + h) * D + j0,
+                _mm512_mul_ps(_mm512_set1_ps(scale), _mm512_fmadd_ps(d, _mm512_set1_ps(kq), _mm512_mul_ps(va, wq))));
+            for (int64_t i = 0; i < D; ++i) {
+                _mm512_storeu_ps(Sb + i * 16, _mm512_fmadd_ps(_mm512_set1_ps(kr[i]), d, _mm512_mul_ps(va, _mm512_loadu_ps(Sb + i * 16))));
+            }
+            const int64_t slot = T - 1 - t;
+            if (slot < K) store_state(slot);
+        }
+    }
+    return true;
+}
+
 static void ggml_compute_forward_gated_delta_net_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
+#if defined(__AVX512F__)
+    if (ggml_compute_forward_gated_delta_net_chunked(params, dst)) {
+        return;
+    }
+#endif
     ggml_tensor * V = dst->src[2];
     const int64_t S_v = V->ne[0];
     const int64_t nh  = V->ne[1] * V->ne[3];
