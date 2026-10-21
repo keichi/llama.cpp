@@ -10162,38 +10162,6 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int ir1 = MIN(ir0 + dr, nr);
     const int ir  = ir1 - ir0;
 
-#if defined(__AVX512F__)
-    // many tokens: per channel row, 16 consecutive outputs from contiguous loads of the sliding window, scattered
-    // into the [d_inner, n_t] output (same summation order as below, but fused multiply-adds). GGML_CPU_CONV_VEC=0 (A/B: conv_v)
-    static const int conv_vec = getenv("GGML_CPU_CONV_VEC") ? atoi(getenv("GGML_CPU_CONV_VEC")) : 0;  // no measurable gain
-    if (n_t >= 16 && nc <= 8 && dst->nb[0] == sizeof(float) && dst->nb[1] / sizeof(float) * 15 < INT32_MAX &&
-        ggml_cpu_ab_pick("conv_v", conv_vec)) {
-        const __m512i oidx = _mm512_mullo_epi32(_mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
-                                                _mm512_set1_epi32((int) (dst->nb[1] / sizeof(float))));
-        for (int i3 = 0; i3 < n_s; ++i3) {
-            for (int i1 = ir0; i1 < ir1; ++i1) {
-                const float * srow = (const float *) ((const char *) src0->data + i1*src0->nb[1] + i3*src0->nb[2]);
-                const float * c    = (const float *) ((const char *) src1->data + i1*src1->nb[1]);
-                float * x = (float *) ((char *) dst->data + i1*dst->nb[0] + i3*dst->nb[2]);
-                __m512 cw[8];
-                for (int i0 = 0; i0 < nc; ++i0) cw[i0] = _mm512_set1_ps(c[i0]);
-                int i2 = 0;
-                for (; i2 + 16 <= n_t; i2 += 16) {
-                    __m512 acc = _mm512_mul_ps(_mm512_loadu_ps(srow + i2), cw[0]);
-                    for (int i0 = 1; i0 < nc; ++i0) acc = _mm512_fmadd_ps(_mm512_loadu_ps(srow + i2 + i0), cw[i0], acc);
-                    _mm512_i32scatter_ps(x + (size_t) i2 * (dst->nb[1] / sizeof(float)), oidx, acc, 4);
-                }
-                for (; i2 < n_t; ++i2) {
-                    float sumf = 0.0f;
-                    for (int i0 = 0; i0 < nc; ++i0) sumf += srow[i2 + i0] * c[i0];
-                    x[(size_t) i2 * (dst->nb[1] / sizeof(float))] = sumf;
-                }
-            }
-        }
-        return;
-    }
-#endif
-
     for (int i3 = 0; i3 < n_s; ++i3) {
         for (int i2 = 0; i2 < n_t; ++i2) {
             // {d_conv - 1 + n_t, d_inner, n_seqs}
@@ -11617,7 +11585,7 @@ size_t ggml_cpu_gdn_chunk_wsize(const ggml_tensor * dst, int nth) {
     const int64_t S_v = v->ne[0], H = v->ne[1], T = v->ne[2], NS = v->ne[3];
     const int64_t nch = T / GDN_C;
     if (nch < 2 || S_v % 16 || S_v > 256 || dst->src[3]->ne[0] != 1) return 0;
-    const size_t per_chunk = (size_t) 2 * GDN_C * GDN_C + 2 * GDN_C + (size_t) GDN_C * S_v;
+    const size_t per_chunk = (size_t) 2 * GDN_C * GDN_C + 2 * GDN_C;
     const size_t per_thread = (size_t) S_v * 16 + (size_t) 4 * GDN_C * 16 + 64;
     return (NS * H * nch * per_chunk + (size_t) nth * per_thread) * sizeof(float) + 256;
 }
@@ -11639,7 +11607,7 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
     const int64_t neq1 = src_q->ne[1], nek1 = src_k->ne[1];
     const int64_t rq3 = NS / src_q->ne[3], rk3 = NS / src_k->ne[3];
     const float scale = 1.0f / sqrtf((float) D);
-    const size_t per_chunk = (size_t) 2 * C * C + 2 * C + (size_t) C * D;  // L | M | gamma | exp(G_{C-1} - G_s) | decayed k
+    const size_t per_chunk = (size_t) 2 * C * C + 2 * C;  // L | M | gamma | exp(G_{C-1} - G_s)
     float * wbase = (float *) GGML_PAD((uintptr_t) params->wdata, 64);
     // GGML_CPU_GDN_OWNBUF=1 (default): phase 1 writes to a buffer of its own instead of the shared work buffer,
     // whose lines the previous ops left in every core's cache (writing there first invalidates all those copies)
@@ -11670,18 +11638,15 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
 
     static const int gdn_dbg = getenv("GGML_CPU_GDN_DBG") ? atoi(getenv("GGML_CPU_GDN_DBG")) : 0;
     const int64_t tp0 = gdn_dbg ? ggml_time_us() : 0;
-    // flush denormals to zero while this runs: strongly decaying heads make denormal decay factors and state
-    // entries, and the microcode assists made those threads 2x slower (5.5-6 ms vs 2.5 ms). GGML_CPU_GDN_FTZ=0 keeps them
-    static const int ftz = getenv("GGML_CPU_GDN_FTZ") ? atoi(getenv("GGML_CPU_GDN_FTZ")) : 1;
-    const unsigned int csr = _mm_getcsr();
-    if (ftz) _mm_setcsr(csr | 0x8040);  // FTZ | DAZ
+    // strongly decaying heads make denormal decay factors and state entries; the graph runs with FTZ/DAZ
+    // (GGML_CPU_FTZ), without it the microcode assists made those threads 2x slower (5.5-6 ms vs 2.5 ms)
     // phase 1: per (seq, head, chunk)
     {
         const int64_t n1 = NS * H * nch;
         const int64_t dr = (n1 + params->nth - 1) / params->nth, a0 = std::min(n1, dr * params->ith), a1 = std::min(n1, a0 + dr);
         for (int64_t it = a0; it < a1; ++it) {
             const int64_t sq = it / (H * nch), h = (it / nch) % H, c = it % nch, t0 = c * C;
-            float * L = wbase + it * per_chunk, * Mq = L + C * C, * gam = Mq + C * C, * ed = gam + C, * Kt = ed + C;
+            float * L = wbase + it * per_chunk, * Mq = L + C * C, * gam = Mq + C * C, * ed = gam + C;
             alignas(64) float G[GDN_C];
             float acc = 0.0f;
             for (int64_t r = 0; r < C; ++r) { acc += gval(sq, h, t0 + r); G[r] = acc; gam[r] = expf(acc); }
@@ -11718,8 +11683,6 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
                     _mm512_storeu_ps(L + r * C + u * 16, _mm512_maskz_mul_ps(lt, _mm512_mul_ps(vb, e), kk[u]));
                 }
                 ed[r] = expf(G[C - 1] - G[r]);
-                const __m512 edv = _mm512_set1_ps(ed[r]);
-                for (int64_t i = 0; i < D; i += 16) _mm512_storeu_ps(Kt + r * D + i, _mm512_mul_ps(edv, _mm512_loadu_ps(kr + i)));
             }
         }
     }
@@ -11741,7 +11704,7 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
         for (int64_t i = 0; i < D; ++i) for (int jj = 0; jj < 16; ++jj) Sb[i * 16 + jj] = sin[(j0 + jj) * D + i];
         for (int64_t c = 0; c < nch; ++c) {
             const int64_t t0 = c * C;
-            const float * L = wbase + ((sq * H + h) * nch + c) * per_chunk, * Mq = L + C * C, * gam = Mq + C * C, * ed = gam + C, * Kt = ed + C;
+            const float * L = wbase + ((sq * H + h) * nch + c) * per_chunk, * Mq = L + C * C, * gam = Mq + C * C, * ed = gam + C;
             // S0^T k_r and S0^T q_r for 4 rows at a time (8 independent FMA chains)
             for (int64_t r = 0; r < C; r += 4) {
                 const float * kr[4], * qr[4];
@@ -11783,14 +11746,11 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
                 }
                 for (int u = 0; u < 4; ++u) _mm512_storeu_ps(attn + ((sq * T + t0 + r + u) * H + h) * D + j0, _mm512_mul_ps(_mm512_set1_ps(scale), o[u]));
             }
-            // state update, 4 rows of the state block at a time. GGML_CPU_GDN_LOCALKT=1 (default): the decayed k is
-            // taken from the k rows (read here anyway) instead of phase 1's copy written by another thread
-            static const int localkt = getenv("GGML_CPU_GDN_LOCALKT") ? atoi(getenv("GGML_CPU_GDN_LOCALKT")) : 1;
-            if (localkt) {
-                // fold the decay exp(G_{C-1} - G_s) into D: S += sum_s k_s (e_s D_s)
-                for (int64_t s3 = 0; s3 < C; ++s3) {
-                    _mm512_storeu_ps(Dm + s3 * 16, _mm512_mul_ps(_mm512_set1_ps(ed[s3]), _mm512_loadu_ps(Dm + s3 * 16)));  // not gamma ratios: gamma underflows
-                }
+            // state update, 4 rows of the state block at a time. The decay exp(G_{C-1} - G_s) is folded into D,
+            // S += sum_s k_s (e_s D_s), so k comes from the k rows (read here anyway) and not from a copy written by
+            // another thread in phase 1
+            for (int64_t s3 = 0; s3 < C; ++s3) {
+                _mm512_storeu_ps(Dm + s3 * 16, _mm512_mul_ps(_mm512_set1_ps(ed[s3]), _mm512_loadu_ps(Dm + s3 * 16)));  // not gamma ratios: gamma underflows
             }
             const __m512 gc = _mm512_set1_ps(gam[C - 1]);
             for (int64_t i = 0; i < D; i += 4) {
@@ -11798,7 +11758,7 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
                 for (int u = 0; u < 4; ++u) sr[u] = _mm512_mul_ps(gc, _mm512_loadu_ps(Sb + (i + u) * 16));
                 for (int64_t s3 = 0; s3 < C; ++s3) {
                     const __m512 dv = _mm512_loadu_ps(Dm + s3 * 16);
-                    const float * kt = localkt ? krow(sq, h, t0 + s3) + i : Kt + s3 * D + i;
+                    const float * kt = krow(sq, h, t0 + s3) + i;
                     for (int u = 0; u < 4; ++u) sr[u] = _mm512_fmadd_ps(_mm512_set1_ps(kt[u]), dv, sr[u]);
                 }
                 for (int u = 0; u < 4; ++u) _mm512_storeu_ps(Sb + (i + u) * 16, sr[u]);
@@ -11831,7 +11791,6 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
             if (slot < K) store_state(slot);
         }
     }
-    if (ftz) _mm_setcsr(csr);
     if (gdn_dbg && (gdn_dbg >= 2 || params->ith == 0 || params->ith == params->nth - 1)) {
         fprintf(stderr, "gdnchunk ith=%d phase1 %lld wait %lld phase2 %lld us (items %lld)\n", params->ith, (long long) (tp1 - tp0),
             (long long) (tp2 - tp1), (long long) (ggml_time_us() - tp2), (long long) (b1 - b0));
