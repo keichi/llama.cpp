@@ -205,11 +205,14 @@ struct tile_config_t{
 //    advanced-matrix-extensions-intrinsics-functions.html
 //
 
+// tile configuration currently loaded on this thread (shared by the int8 and bf16 kernels)
+static thread_local tile_config_t amx_cfg_loaded = {};
+
 inline void ggml_tile_config_init(void) {
     // Tile shapes are process state rather than instruction operands, so a second
     // palette must be able to displace the first. Track what is loaded instead of
     // latching on first use.
-    static thread_local tile_config_t loaded = {};
+    tile_config_t & loaded = amx_cfg_loaded;
 
     alignas(64) tile_config_t tc = {};
     tc.palette_id = 1;
@@ -2448,6 +2451,10 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
     GGML_DISPATCH_QTYPES(TYPE, [&] {
         const size_t row_size_A = K / blck_size * sizeof(vec_dot_type);
         desired_wsize = n_batch * M * row_size_A;
+        if (M > 1 && n_batch == 1) {
+            // bf16 prefill path (amx_mm_bf16): A converted to bf16, rows padded to 32
+            desired_wsize = std::max(desired_wsize, (size_t) GGML_PAD(M, 32) * K * sizeof(ggml_bf16_t));
+        }
         if (M == 1 && n_batch == 1) {
             // split-K partial sums of the barrier-free M=1 path (amx_mm1_nb): at most KB/8 slices
             desired_wsize = GGML_PAD(desired_wsize, 64) + (size_t) std::max(1, (int) (K / blck_size / 8)) * dst->ne[0] * sizeof(float);
@@ -2518,10 +2525,141 @@ static bool amx_mm1_nb(const ggml_compute_params * params, struct ggml_tensor * 
 //
 // the function performs: dst = src1 @ src0.T for each batch
 //
+// ---- prefill on AMX-BF16 ----------------------------------------------------------------------------------------
+// Q8_0 needs its per-32 block scales applied after every int8 tile product (tile store + AVX-512 rescale per K step),
+// which keeps AMX-INT8 far below its peak. Here the weights are dequantized to bf16 once per 32-column strip (scales
+// folded in) and the activations converted to bf16, so tdpbf16ps accumulates fp32 over all of K inside the tiles and
+// C is stored once. GGML_AMX_BF16=1 enables for M >= GGML_AMX_BF16_MIN_M (default 32) (A/B: bf16)
+static void amx_tile_config_bf16() {
+    alignas(64) tile_config_t tc = {};
+    tc.palette_id = 1;
+    for (int t = 0; t < 8; ++t) { tc.rows[t] = 16; tc.colsb[t] = 64; }
+    if (memcmp(&amx_cfg_loaded, &tc, sizeof(tc)) == 0) return;
+    _tile_loadconfig(&tc);
+    amx_cfg_loaded = tc;
+}
+
+// one packed Q8_0 tile (16 cols x 32 k, VNNI-4 int8 + 16 fp16 scales) -> bf16 B tile for tdpbf16ps
+// (16 rows of k pairs x 16 cols x 2), 1 KiB
+static inline void amx_dequant_q8_0_tile_bf16(ggml_bf16_t * RESTRICT out, const char * RESTRICT packed) {
+    const ggml_half * d = (const ggml_half *) (packed + TILE_N * TILE_K);
+    // scale per float lane: lane j of the 4-col group c covers col 4c + j/4
+    const __m512 dall = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) d));  // d[0..15]
+    __m512 sc[4];
+    for (int c = 0; c < 4; ++c) {
+        const __m512i idx = _mm512_set_epi32(4*c+3, 4*c+3, 4*c+3, 4*c+3, 4*c+2, 4*c+2, 4*c+2, 4*c+2,
+                                             4*c+1, 4*c+1, 4*c+1, 4*c+1, 4*c+0, 4*c+0, 4*c+0, 4*c+0);
+        sc[c] = _mm512_permutexvar_ps(idx, dall);
+    }
+    // dword (= bf16 pair) selection: even dwords -> k pair 0 of the group, odd -> pair 1
+    const __m512i even = _mm512_set_epi32(30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+    const __m512i odd  = _mm512_set_epi32(31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
+    for (int g = 0; g < 8; ++g) {
+        const __m512i q = _mm512_loadu_si512((const __m512i *) (packed + g * 64));  // 16 cols x 4 k
+        __m512 f[4];
+        for (int c = 0; c < 4; ++c) {
+            f[c] = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(q, c))), sc[c]);
+        }
+        // bf16 in (col, k) order: lo = cols 0..7, hi = cols 8..15
+        const __m512i lo = (__m512i) _mm512_cvtne2ps_pbh(f[1], f[0]);
+        const __m512i hi = (__m512i) _mm512_cvtne2ps_pbh(f[3], f[2]);
+        _mm512_storeu_si512((__m512i *) (out + (2 * g + 0) * 32), _mm512_permutex2var_epi32(lo, even, hi));
+        _mm512_storeu_si512((__m512i *) (out + (2 * g + 1) * 32), _mm512_permutex2var_epi32(lo, odd, hi));
+    }
+}
+
+static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const int M = dst->ne[1], N = dst->ne[0], K = src0->ne[0];
+    const int ldc = dst->nb[1] / sizeof(float);
+    const int KB = K / QK8_0;
+    const int TILE_SIZE = get_tile_size<block_q8_0>();
+    const int Mp = GGML_PAD(M, 32);
+    ggml_bf16_t * A = (ggml_bf16_t *) params->wdata;
+    GGML_ASSERT(params->wsize >= (size_t) Mp * K * sizeof(ggml_bf16_t));
+
+    // A -> bf16 (padding rows zero)
+    {
+        int rb, re;
+        balance211(Mp, params->nth, params->ith, rb, re);
+        for (int r = rb; r < re; ++r) {
+            ggml_bf16_t * a = A + (size_t) r * K;
+            if (r >= M) { memset(a, 0, K * sizeof(ggml_bf16_t)); continue; }
+            const float * x = (const float *) ((const char *) src1->data + r * src1->nb[1]);
+            int k = 0;
+            for (; k + 32 <= K; k += 32) {
+                _mm512_storeu_si512((__m512i *) (a + k), (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(x + k + 16), _mm512_loadu_ps(x + k)));
+            }
+            for (; k < K; ++k) a[k] = GGML_FP32_TO_BF16(x[k]);
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    const int NBc = N / 32, MB = Mp / 32;
+    const int MC = std::max(1, std::min(MB, (2 * params->nth + NBc - 1) / NBc));  // row chunks per strip
+    int ib, ie;
+    balance211(NBc * MC, params->nth, params->ith, ib, ie);
+    if (ib >= ie) return;
+
+    amx_tile_config_bf16();
+    thread_local std::vector<ggml_bf16_t> Bt;  // [2 tiles][KB][512 bf16]
+    if (Bt.size() < (size_t) 2 * KB * 512) Bt.resize((size_t) 2 * KB * 512);
+    alignas(64) float ctmp[32 * 32];
+    int strip = -1;
+    for (int i = ib; i < ie; ++i) {
+        const int cb = i / MC, mc = i % MC;
+        if (cb != strip) {
+            for (int t = 0; t < 2; ++t) {
+                for (int kb = 0; kb < KB; ++kb) {
+                    amx_dequant_q8_0_tile_bf16(Bt.data() + ((size_t) t * KB + kb) * 512,
+                        (const char *) src0->data + PACKED_INDEX(cb * 2 + t, kb, KB, TILE_SIZE));
+                }
+            }
+            strip = cb;
+        }
+        const int mb0 = (int) ((int64_t) mc * MB / MC), mb1 = (int) ((int64_t) (mc + 1) * MB / MC);
+        for (int mb = mb0; mb < mb1; ++mb) {
+            const int r = mb * 32;
+            _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
+            for (int kb = 0; kb < KB; ++kb) {
+                _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
+                _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
+                _tile_loadd(0, Bt.data() + (size_t) kb * 512, 64);
+                _tile_loadd(1, Bt.data() + ((size_t) KB + kb) * 512, 64);
+                _tile_dpbf16ps(4, 2, 0);
+                _tile_dpbf16ps(5, 3, 0);
+                _tile_dpbf16ps(6, 2, 1);
+                _tile_dpbf16ps(7, 3, 1);
+            }
+            float * C = (float *) dst->data + (size_t) r * ldc + cb * 32;
+            if (r + 32 <= M) {
+                _tile_stored(4, C, ldc * sizeof(float));
+                _tile_stored(5, C + 16 * ldc, ldc * sizeof(float));
+                _tile_stored(6, C + 16, ldc * sizeof(float));
+                _tile_stored(7, C + 16 * ldc + 16, ldc * sizeof(float));
+            } else {
+                _tile_stored(4, ctmp, 32 * sizeof(float));
+                _tile_stored(5, ctmp + 16 * 32, 32 * sizeof(float));
+                _tile_stored(6, ctmp + 16, 32 * sizeof(float));
+                _tile_stored(7, ctmp + 16 * 32 + 16, 32 * sizeof(float));
+                for (int rr = 0; rr < M - r; ++rr) memcpy(C + (size_t) rr * ldc, ctmp + rr * 32, 32 * sizeof(float));
+            }
+        }
+    }
+}
+
 static bool amx_mm1_fast_ok(struct ggml_tensor * const * dsts, int nw);
 static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw, struct ggml_tensor * glu = nullptr);
 
 void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_tensor * dst) {
+    static const int bf16_env   = getenv("GGML_AMX_BF16") ? atoi(getenv("GGML_AMX_BF16")) : 0;
+    static const int bf16_min_m = getenv("GGML_AMX_BF16_MIN_M") ? atoi(getenv("GGML_AMX_BF16_MIN_M")) : 32;
+    if (dst->src[0]->type == GGML_TYPE_Q8_0 && dst->ne[1] >= bf16_min_m && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+        dst->src[1]->type == GGML_TYPE_F32 && dst->ne[0] % 32 == 0 && ggml_cpu_ab_pick("bf16", bf16_env)) {
+        amx_mm_bf16(params, dst);
+        return;
+    }
     static const int mm_nb_env = getenv("GGML_AMX_MM_NB") ? atoi(getenv("GGML_AMX_MM_NB")) : 0;
     static const int splitk_env = getenv("GGML_AMX_SPLITK") ? atoi(getenv("GGML_AMX_SPLITK")) : 4;
     if (dst->ne[1] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1 && splitk_env == 0 && ggml_cpu_ab_pick("mm_nb", mm_nb_env) && amx_mm1_nb(params, dst)) {
