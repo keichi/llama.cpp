@@ -4025,7 +4025,7 @@ bool ggml_cpu_conv_direct_ok(const struct ggml_tensor * conv) {
 }
 static void ggml_cpu_conv_direct_prepare(struct ggml_cgraph * g) {
     static int env = -1;
-    if (env < 0) { const char * e = getenv("GGML_CPU_CONV_DIRECT"); env = e ? atoi(e) : 1; }
+    if (env < 0) { const char * e = getenv("GGML_CPU_CONV_DIRECT"); env = e ? atoi(e) : 0; }  // off: KLD 7.38 (wrong results), cause not found yet
     const int on = ggml_cpu_ab_pick("convdirect", env);
     for (int i = 0; i < g->n_nodes; i++) {
         struct ggml_tensor * n = g->nodes[i];
