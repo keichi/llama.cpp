@@ -3143,7 +3143,8 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
         (bf16_all || dst->ne[0] / 32 >= params->nth || (getenv("GGML_AMX_BF16_2D") && atoi(getenv("GGML_AMX_BF16_2D")) != 0)) &&
         ggml_cpu_ab_pick("bf16", bf16_env)) {
         static const int grid_env = getenv("GGML_AMX_BF16_GRID") ? atoi(getenv("GGML_AMX_BF16_GRID")) : 1;
-        if (grid_env && !getenv("GGML_AMX_BF16_TIME")) {
+        // the grid only (the multi path's 1D split is the same as amx_mm_bf16's, which also handles huge N)
+        if (grid_env && !getenv("GGML_AMX_BF16_TIME") && (grid_env >= 2 || dst->ne[0] / 32 < 2 * params->nth)) {
             struct ggml_tensor * d1[1] = { dst };
             amx_mm_bf16_multi(params, d1, 1);
         } else {
@@ -3772,13 +3773,15 @@ static void amx_mm_bf16_multi(const ggml_compute_params * params, struct ggml_te
     int i0, i1;
     balance211(NT * MB, params->nth, params->ith, i0, i1);
     if (i0 >= i1) return;
-    const int g0 = i0 / MB, g1 = (i1 - 1) / MB + 1, nst = g1 - g0;
+    const int gA = i0 / MB, gB = (i1 - 1) / MB + 1;
     amx_tile_config_bf16();
     alignas(64) float ctmp[32 * 32];
     thread_local std::vector<ggml_bf16_t> Bm;
+    // the thread's strips in groups of up to 16 (huge N, e.g. an output layer: one group after another)
+    for (int g0 = gA; g0 < gB; g0 += 16) {
+    const int nst = std::min(16, gB - g0);
     if (Bm.size() < (size_t) nst * 2 * KB * 512) Bm.resize((size_t) nst * 2 * KB * 512);
-    int wof[16];  // weight of each of the thread's strips (nst <= 16 checked below)
-    GGML_ASSERT(nst <= 16);
+    int wof[16];
     for (int si = 0; si < nst; ++si) {
         const int g = g0 + si;
         int w = 0;
@@ -3824,6 +3827,7 @@ static void amx_mm_bf16_multi(const ggml_compute_params * params, struct ggml_te
                 for (int rr = 0; rr < M - r; ++rr) memcpy(C + (size_t) rr * ldc, ctmp + rr * 32, 32 * sizeof(float));
             }
         }
+    }
     }
 }
 
