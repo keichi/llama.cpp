@@ -19,6 +19,7 @@
 
 #if defined(__gnu_linux__)
 #include <sys/syscall.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -2684,13 +2685,24 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     static const int tme = getenv("GGML_AMX_BF16_TIME") ? atoi(getenv("GGML_AMX_BF16_TIME")) : 0;
     struct phase_timer {
         int on, ith; int64_t t0, t1 = 0, t2 = 0; int K, N; const char * w; const char * x; int64_t xnb1; const char * xop; const char * xop0;
+        long flt0 = 0, flt1 = 0;
+        static long minflt() {
+#if defined(__linux__)
+            struct rusage ru;
+            getrusage(RUSAGE_THREAD, &ru);
+            return ru.ru_minflt;
+#else
+            return 0;
+#endif
+        }
         ~phase_timer() {
-            if (on) fprintf(stderr, "bf16time ith=%d K=%d N=%d conv %lld wait %lld rest %lld w=%s x=%s xnb1=%lld xop=%s<-%s\n", ith, K, N,
-                (long long) (t1 - t0), (long long) (t2 - t1), (long long) (ggml_time_us() - t2), w, x, (long long) xnb1, xop, xop0);
+            if (on) fprintf(stderr, "bf16time ith=%d K=%d N=%d conv %lld wait %lld rest %lld w=%s x=%s xnb1=%lld xop=%s<-%s convflt %ld\n", ith, K, N,
+                (long long) (t1 - t0), (long long) (t2 - t1), (long long) (ggml_time_us() - t2), w, x, (long long) xnb1, xop, xop0, flt1 - flt0);
         }
     } pt { tme && (tme == 2 || params->ith == 0 || params->ith == params->nth - 1), params->ith, tme ? ggml_time_us() : 0, 0, 0, K, N,
            src0->name, src1->name, (int64_t) src1->nb[1], ggml_op_desc(src1),
            src1->src[0] ? ggml_op_desc(src1->src[0]) : "-" };
+    if (pt.on) pt.flt0 = phase_timer::minflt();
 
     // A -> bf16 (padding rows zero). GGML_AMX_BF16_NT=1: non-temporal stores (A was just read by every thread in the
     // previous matmul, so normal stores must first invalidate those copies; A/B: bf16nt)
@@ -2716,7 +2728,7 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
         }
         if (nt) _mm_sfence();
     }
-    if (pt.on) pt.t1 = ggml_time_us();
+    if (pt.on) { pt.t1 = ggml_time_us(); pt.flt1 = phase_timer::minflt(); }
     ggml_barrier(params->threadpool);
     if (pt.on) pt.t2 = ggml_time_us();
 
