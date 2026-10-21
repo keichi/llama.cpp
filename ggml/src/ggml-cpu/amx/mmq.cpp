@@ -2889,6 +2889,45 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
                 }
             }
         }
+        // GGML_AMX_BF16_KC = k blocks (of 32) per chunk: A's 32 x 32*KC chunk is reused from L1 across the thread's
+        // strips, partial sums kept in a per-thread buffer between chunks (0 = whole K per strip, as before)
+        static const int kc_env = getenv("GGML_AMX_BF16_KC") ? atoi(getenv("GGML_AMX_BF16_KC")) : 0;
+        if (kc_env > 0 && kc_env < KB) {
+            alignas(64) float cacc[8 * 32 * 32];
+            for (int mb = 0; mb < MB; ++mb) {
+                const int r = mb * 32;
+                for (int kc = 0; kc < KB; kc += kc_env) {
+                    const int kce = std::min(KB, kc + kc_env);
+                    for (int si = 0; si < ns; ++si) {
+                        const ggml_bf16_t * B = Bm.data() + (size_t) si * 2 * KB * 512;
+                        float * cp = cacc + si * 32 * 32;
+                        if (kc == 0) {
+                            _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
+                        } else {
+                            _tile_loadd(4, cp, 128); _tile_loadd(5, cp + 16 * 32, 128);
+                            _tile_loadd(6, cp + 16, 128); _tile_loadd(7, cp + 16 * 32 + 16, 128);
+                        }
+                        for (int kb = kc; kb < kce; ++kb) {
+                            _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
+                            _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
+                            _tile_loadd(0, B + (size_t) kb * 512, 64);
+                            _tile_loadd(1, B + ((size_t) KB + kb) * 512, 64);
+                            _tile_dpbf16ps(4, 2, 0);
+                            _tile_dpbf16ps(5, 3, 0);
+                            _tile_dpbf16ps(6, 2, 1);
+                            _tile_dpbf16ps(7, 3, 1);
+                        }
+                        _tile_stored(4, cp, 128); _tile_stored(5, cp + 16 * 32, 128);
+                        _tile_stored(6, cp + 16, 128); _tile_stored(7, cp + 16 * 32 + 16, 128);
+                    }
+                }
+                for (int si = 0; si < ns; ++si) {
+                    float * C = (float *) dst->data + (size_t) r * ldc + (ib + si) * 32;
+                    for (int rr = 0; rr < 32 && r + rr < M; ++rr) memcpy(C + (size_t) rr * ldc, cacc + si * 32 * 32 + rr * 32, 32 * sizeof(float));
+                }
+            }
+            return;
+        }
         for (int mb = 0; mb < MB; ++mb) {
             const int r = mb * 32;
             for (int si = 0; si < ns; ++si) {
