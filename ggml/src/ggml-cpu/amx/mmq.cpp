@@ -10,6 +10,7 @@
 #include "simd-mappings.h"
 #include "quants.h"
 #include "ggml-quants.h"
+#include "vec.h"
 #include <cstring>
 #include <algorithm>
 #include <type_traits>
@@ -2460,7 +2461,7 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
 // the function performs: dst = src1 @ src0.T for each batch
 //
 static bool amx_mm1_fast_ok(struct ggml_tensor * const * dsts, int nw);
-static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw);
+static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw, struct ggml_tensor * glu = nullptr);
 
 void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_tensor * dst) {
     // M=1 without internal barriers (per-thread input quantization, no split-K): GGML_AMX_MM_FAST=1 (A/B: mm_fast)
@@ -2703,7 +2704,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
 // (e.g. ffn gate and up): every thread builds the tiny expert layout itself, quantizes only the rows of its
 // own work items into a private buffer and writes dst directly. Returns false (nothing done) when the rows
 // do not fit the VNNI kernels; the decision depends only on ids, so all threads agree.
-static bool amx_mmid_fast(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw) {
+static bool amx_mmid_fast(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw, struct ggml_tensor * glu = nullptr) {
     const struct ggml_tensor * src0 = dsts[0]->src[0];
     const struct ggml_tensor * src1 = dsts[0]->src[1];
     const struct ggml_tensor * ids  = dsts[0]->src[2];
@@ -2756,19 +2757,20 @@ static bool amx_mmid_fast(const ggml_compute_params * params, struct ggml_tensor
         }
         const int per = N / BN;
         int ib, ie;
-        balance211(nw * nu * per, params->nth, params->ith, ib, ie);
+        // with glu (gate, up, swiglu fused): one item computes both weights for its columns and writes silu(g)*u
+        const int nwi = glu ? 1 : nw;
+        balance211(nwi * nu * per, params->nth, params->ith, ib, ie);
 
         thread_local std::vector<char> qa_l;
         if (qa_l.size() < (size_t) 4 * row_size_A) qa_l.resize((size_t) 4 * row_size_A);
-        float c_l[4 * 64];
+        float c_l[4 * 64], c_g[4 * 64];
         const float * cached[4] = { nullptr, nullptr, nullptr, nullptr };
         int cached_m = 0;
 
         // items ordered (expert, weight, column block): a thread's run covers few experts, so the
         // quantized rows are reused across gate/up of the same expert
         for (int i = ib; i < ie; ++i) {
-            const int j = i / (nw * per), w = (i / per) % nw, nb = i % per, M = um[j];
-            struct ggml_tensor * dst = dsts[w];
+            const int j = i / (nwi * per), w = (i / per) % nwi, nb = i % per, M = um[j];
             const float * src[4];
             bool same = M == cached_m;
             for (int m = 0; m < M; ++m) {
@@ -2783,28 +2785,39 @@ static bool amx_mmid_fast(const ggml_compute_params * params, struct ggml_tensor
                 }
                 cached_m = M;
             }
-            const char * B = (const char *) dst->src[0]->data + ue[j] * packed_size + PACKED_INDEX(nb * (BN / TILE_N), 0, KB, TILE_SIZE);
-            auto dst_row = [&](int m) {
-                const int t = urow[j][m] / n_used, s = urow[j][m] % n_used;
-                return (float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]) + nb * BN;
+            auto row_of = [&](struct ggml_tensor * t, int m) {
+                const int tk = urow[j][m] / n_used, s = urow[j][m] % n_used;
+                return (float *) ((char *) t->data + s * t->nb[1] + tk * t->nb[2]) + nb * BN;
             };
-            if (M == 1) {
-                float * C = dst_row(0);
-                switch (BN) {
-                    case 64: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 64, blck_size>::apply(KB, qa_l.data(), B, C, N); break;
-                    case 32: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 32, blck_size>::apply(KB, qa_l.data(), B, C, N); break;
-                    default: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 16, blck_size>::apply(KB, qa_l.data(), B, C, N); break;
-                }
-            } else {
-                if constexpr (std::is_same<type, block_q8_0>::value) {
+            // compute weight w's block for the M rows into C (ldc), M == 1 straight into dst when not fusing
+            auto block = [&](int w, float * C, int ldc) {
+                const char * B = (const char *) dsts[w]->src[0]->data + ue[j] * packed_size + PACKED_INDEX(nb * (BN / TILE_N), 0, KB, TILE_SIZE);
+                if (M == 1) {
                     switch (BN) {
-                        case 64: tinygemm_kernel_vnni_q8_0_m<4>(M, KB, 0, KB, qa_l.data(), B, c_l, BN); break;
-                        case 32: tinygemm_kernel_vnni_q8_0_m<2>(M, KB, 0, KB, qa_l.data(), B, c_l, BN); break;
-                        default: tinygemm_kernel_vnni_q8_0_m<1>(M, KB, 0, KB, qa_l.data(), B, c_l, BN); break;
+                        case 64: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 64, blck_size>::apply(KB, qa_l.data(), B, C, ldc); break;
+                        case 32: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 32, blck_size>::apply(KB, qa_l.data(), B, C, ldc); break;
+                        default: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 16, blck_size>::apply(KB, qa_l.data(), B, C, ldc); break;
+                    }
+                } else if constexpr (std::is_same<type, block_q8_0>::value) {
+                    switch (BN) {
+                        case 64: tinygemm_kernel_vnni_q8_0_m<4>(M, KB, 0, KB, qa_l.data(), B, C, ldc); break;
+                        case 32: tinygemm_kernel_vnni_q8_0_m<2>(M, KB, 0, KB, qa_l.data(), B, C, ldc); break;
+                        default: tinygemm_kernel_vnni_q8_0_m<1>(M, KB, 0, KB, qa_l.data(), B, C, ldc); break;
                     }
                 }
+            };
+            if (glu) {
+                block(0, c_g, BN);
+                block(1, c_l, BN);
                 for (int m = 0; m < M; ++m) {
-                    memcpy(dst_row(m), c_l + m * BN, BN * sizeof(float));
+                    ggml_vec_swiglu_f32(BN, row_of(glu, m), c_g + m * BN, c_l + m * BN);
+                }
+            } else if (M == 1) {
+                block(w, row_of(dsts[w], 0), N);
+            } else {
+                block(w, c_l, BN);
+                for (int m = 0; m < M; ++m) {
+                    memcpy(row_of(dsts[w], m), c_l + m * BN, BN * sizeof(float));
                 }
             }
         }
@@ -2826,7 +2839,7 @@ static bool amx_mm1_fast_ok(struct ggml_tensor * const * dsts, int nw) {
     }
     return dsts[0]->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(dsts[0]->src[1]);
 }
-static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw) {
+static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw, struct ggml_tensor * glu) {
     const struct ggml_tensor * src1 = dsts[0]->src[1];
     const int K = dsts[0]->src[0]->ne[0];
     const enum ggml_type TYPE = dsts[0]->src[0]->type;
@@ -2834,8 +2847,10 @@ static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor 
         const int KB = K / blck_size;
         const int TILE_SIZE = get_tile_size<type>();
         const int row_size_A = KB * sizeof(vec_dot_type);
+        // with glu (gate, up, swiglu fused) an item covers the same columns of both weights
+        const int nwi = glu ? 1 : nw;
         int64_t cols = 0;
-        for (int w = 0; w < nw; ++w) cols += dsts[w]->ne[0];
+        for (int w = 0; w < nwi; ++w) cols += dsts[w]->ne[0];
         int BN = 16;
         {
             int64_t best = INT64_MAX;
@@ -2854,15 +2869,24 @@ static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor 
         thread_local std::vector<char> qa_l;
         if (qa_l.size() < (size_t) row_size_A) qa_l.resize(row_size_A);
         from_float<vec_dot_type>((const float *) src1->data, qa_l.data(), K);
-        for (int i = ib; i < ie; ++i) {
-            int w = 0, nb = i;
-            while (nb >= dsts[w]->ne[0] / BN) { nb -= (int) (dsts[w]->ne[0] / BN); w++; }
+        auto block = [&](int w, int nb, float * C) {
             const char * B = (const char *) dsts[w]->src[0]->data + PACKED_INDEX(nb * (BN / TILE_N), 0, KB, TILE_SIZE);
-            float * C = (float *) dsts[w]->data + nb * BN;
             switch (BN) {
                 case 64: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 64, blck_size>::apply(KB, qa_l.data(), B, C, 0); break;
                 case 32: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 32, blck_size>::apply(KB, qa_l.data(), B, C, 0); break;
                 default: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 16, blck_size>::apply(KB, qa_l.data(), B, C, 0); break;
+            }
+        };
+        float c_g[64], c_u[64];
+        for (int i = ib; i < ie; ++i) {
+            int w = 0, nb = i;
+            while (nb >= dsts[w]->ne[0] / BN) { nb -= (int) (dsts[w]->ne[0] / BN); w++; }
+            if (glu) {
+                block(0, nb, c_g);
+                block(1, nb, c_u);
+                ggml_vec_swiglu_f32(BN, (float *) glu->data + nb * BN, c_g, c_u);
+            } else {
+                block(w, nb, (float *) dsts[w]->data + nb * BN);
             }
         }
     });
@@ -2883,15 +2907,24 @@ extern "C" int ggml_cpu_amx_siblings_ok(struct ggml_tensor * const * dsts, int n
     }
     return qtype_has_amx_kernels(a->type);
 }
-extern "C" void ggml_cpu_amx_siblings(const struct ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw) {
+// glu: optional swiglu(dsts[0], dsts[1]) node computed in the same pass (gate/up outputs then are not written)
+extern "C" void ggml_cpu_amx_siblings(const struct ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw, struct ggml_tensor * glu) {
     if (dsts[0]->op == GGML_OP_MUL_MAT) {
-        amx_mm1_fast(params, dsts, nw);
+        amx_mm1_fast(params, dsts, nw, glu);
         return;
     }
-    if (!amx_mmid_fast(params, dsts, nw)) {
+    if (!amx_mmid_fast(params, dsts, nw, glu)) {
         for (int w = 0; w < nw; ++w) {
             ggml_backend_amx_mul_mat_id(params, dsts[w]);
             ggml_barrier(params->threadpool);
+        }
+        if (glu) {
+            // same per-row swiglu as the GLU op
+            const int nc = glu->ne[0], nr = ggml_nrows(glu);
+            for (int r = params->ith; r < nr; r += params->nth) {
+                ggml_vec_swiglu_f32(nc, (float *) ((char *) glu->data + r * glu->nb[1]),
+                    (const float *) ((const char *) dsts[0]->data + r * dsts[0]->nb[1]), (const float *) ((const char *) dsts[1]->data + r * dsts[1]->nb[1]));
+            }
         }
     }
 }

@@ -3125,6 +3125,25 @@ static int ggml_cpu_sibling_count(const struct ggml_cgraph * g, int i) {
 #endif
 }
 
+// siblings plus, for a gate/up pair, the swiglu that consumes only them (GGML_CPU_FUSE_GLU=0 disables, A/B: glu)
+static int ggml_cpu_fuse_glu_env = -1;
+static int ggml_cpu_sibling_span(const struct ggml_cgraph * g, int i, int * nsib, struct ggml_tensor ** glu) {
+    *nsib = ggml_cpu_sibling_count(g, i);
+    *glu = NULL;
+    if (*nsib != 2 || i + 2 >= g->n_nodes) return *nsib;
+    if (ggml_cpu_fuse_glu_env < 0) { const char * e = getenv("GGML_CPU_FUSE_GLU"); ggml_cpu_fuse_glu_env = e ? atoi(e) : 1; }
+    if (!ggml_cpu_ab_pick("glu", ggml_cpu_fuse_glu_env)) return *nsib;
+    struct ggml_tensor * t = g->nodes[i + 2];
+    if (t->op != GGML_OP_GLU || ggml_get_glu_op(t) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(t, 1) != 0 ||
+        t->src[0] != g->nodes[i] || t->src[1] != g->nodes[i + 1] || t->type != GGML_TYPE_F32 ||
+        (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_are_same_shape(t, g->nodes[i]) ||
+        !ggml_node_has_n_uses(g, i, 1) || !ggml_node_has_n_uses(g, i + 1, 1)) {
+        return *nsib;
+    }
+    *glu = t;
+    return 3;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -3138,10 +3157,12 @@ static int ggml_cpu_try_fuse_ops(
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
 #if defined(__AMX_INT8__) && defined(__AVX512VNNI__)
-    const int nsib = ggml_cpu_sibling_count(cgraph, node_n);
+    int nsib;
+    struct ggml_tensor * glu;
+    const int span = ggml_cpu_sibling_span(cgraph, node_n, &nsib, &glu);
     if (nsib > 1) {
-        ggml_cpu_amx_siblings(params, cgraph->nodes + node_n, nsib);
-        return nsib - 1;
+        ggml_cpu_amx_siblings(params, cgraph->nodes + node_n, nsib, glu);
+        return span - 1;
     }
 #endif
 
@@ -3325,7 +3346,7 @@ static long ggml_cpu_big_bytes = -1;
 // in-process A/B: with GGML_CPU_AB=<feature> the feature is off / on for alternate graphs of >= 1000 nodes
 // (decode steps share one model load, so memory placement is the same for both), mean wall time per state at exit.
 // features: mmid_fast (AMX MUL_MAT_ID few-row path), group (GGML_CPU_GROUP_A), elide (GGML_CPU_ELIDE=1),
-// small (GGML_CPU_SMALL_N), nosplitk (AMX M=1 split-K off), siblings (GGML_CPU_SIBLINGS), mm_fast (GGML_AMX_MM_FAST)
+// small (GGML_CPU_SMALL_N), nosplitk (AMX M=1 split-K off), siblings (GGML_CPU_SIBLINGS), mm_fast (GGML_AMX_MM_FAST), glu (GGML_CPU_FUSE_GLU)
 static const char * ggml_cpu_ab_feat = NULL;
 static int    ggml_cpu_ab_state = 0, ggml_cpu_ab_init = 0;
 static double ggml_cpu_ab_t[2];
@@ -3384,18 +3405,20 @@ static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct 
             pa.nth = A;
             const bool small_mm = ggml_cpu_small_now > 0 && ggml_cpu_small_now < A && node->op == GGML_OP_MUL_MAT && !ggml_cpu_node_is_solo(node);
             if (small_mm) {
-                const int nsib = ggml_cpu_sibling_count(cgraph, node_n);
+                int nsib;
+                struct ggml_tensor * glu;
+                const int span = ggml_cpu_sibling_span(cgraph, node_n, &nsib, &glu);
                 if (ith < ggml_cpu_small_now) {
                     struct ggml_compute_params ps = params;
                     ps.nth = ggml_cpu_small_now;
                     ggml_cpu_grp = 3;
                     if (nsib > 1) {
-                        ggml_cpu_amx_siblings(&ps, cgraph->nodes + node_n, nsib);
+                        ggml_cpu_amx_siblings(&ps, cgraph->nodes + node_n, nsib, glu);
                     } else {
                         ggml_compute_forward(&ps, node);
                     }
                 }
-                end = node_n + nsib - 1;
+                end = node_n + span - 1;
             } else if (A > 1 && ggml_cpu_node_is_solo(node)) {
                 while (end + 1 < cgraph->n_nodes && (ggml_cpu_node_skip(cgraph->nodes[end + 1]) || ggml_cpu_node_is_solo(cgraph->nodes[end + 1]))) {
                     end++;
