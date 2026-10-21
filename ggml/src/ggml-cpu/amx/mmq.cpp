@@ -2690,7 +2690,10 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
         }
     } pt { tme && (params->ith == 0 || params->ith == params->nth - 1), params->ith, tme ? ggml_time_us() : 0, 0, 0, K, N };
 
-    // A -> bf16 (padding rows zero)
+    // A -> bf16 (padding rows zero). GGML_AMX_BF16_NT=1: non-temporal stores (A was just read by every thread in the
+    // previous matmul, so normal stores must first invalidate those copies; A/B: bf16nt)
+    static const int nt_env = getenv("GGML_AMX_BF16_NT") ? atoi(getenv("GGML_AMX_BF16_NT")) : 0;
+    const bool nt = ggml_cpu_ab_pick("bf16nt", nt_env) && K % 32 == 0 && ((uintptr_t) A % 64) == 0;
     {
         int rb, re;
         balance211(Mp, params->nth, params->ith, rb, re);
@@ -2699,11 +2702,17 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
             if (r >= M) { memset(a, 0, K * sizeof(ggml_bf16_t)); continue; }
             const float * x = (const float *) ((const char *) src1->data + r * src1->nb[1]);
             int k = 0;
+            if (nt) {
+                for (; k + 32 <= K; k += 32) {
+                    _mm512_stream_si512((__m512i *) (a + k), (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(x + k + 16), _mm512_loadu_ps(x + k)));
+                }
+            }
             for (; k + 32 <= K; k += 32) {
                 _mm512_storeu_si512((__m512i *) (a + k), (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(x + k + 16), _mm512_loadu_ps(x + k)));
             }
             for (; k < K; ++k) a[k] = GGML_FP32_TO_BF16(x[k]);
         }
+        if (nt) _mm_sfence();
     }
     if (pt.on) pt.t1 = ggml_time_us();
     ggml_barrier(params->threadpool);
