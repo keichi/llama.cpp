@@ -3266,6 +3266,68 @@ static int ggml_cpu_try_fuse_ops(
     }
 #endif
 
+    if (node->op == GGML_OP_MUL) {
+        // MoE output: experts [n_embd, n_used, T] * router weights [1, n_used, T], then n_used views summed by an ADD
+        // chain. One pass computes y[t] = sum_k w[t][k] * experts[t][k] and skips the weighted tensor (written and
+        // read again otherwise: 2048 tokens, 210 MB per layer). GGML_CPU_MOE_WSUM=0 disables (A/B: moewsum)
+        static int wsum_env = -1;
+        if (wsum_env < 0) { const char * e = getenv("GGML_CPU_MOE_WSUM"); wsum_env = e ? atoi(e) : 1; }
+        const struct ggml_tensor * E = node->src[0], * W = node->src[1];
+        const int64_t nu = E->ne[1];
+        if (ggml_cpu_ab_pick("moewsum", wsum_env) && nu >= 2 && nu <= 64 && node_n + 2*nu - 1 < cgraph->n_nodes &&
+            node->type == GGML_TYPE_F32 && E->type == GGML_TYPE_F32 && W->type == GGML_TYPE_F32 && ggml_are_same_shape(node, E) &&
+            W->ne[0] == 1 && W->ne[1] == nu && W->ne[2] == E->ne[2] && E->ne[3] == 1 && W->ne[3] == 1 &&
+            E->nb[0] == sizeof(float) && node->nb[0] == sizeof(float) && ggml_is_contiguous(node) &&
+            ggml_node_get_use_count(cgraph, node_n) == nu && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            bool ok = true;
+            for (int64_t k = 0; k < nu && ok; k++) {
+                const struct ggml_tensor * v = cgraph->nodes[node_n + 1 + k];
+                ok = v->op == GGML_OP_VIEW && v->src[0] == node && v->view_offs == (size_t) k * node->nb[1] &&
+                     v->ne[0] == node->ne[0] && v->ne[1] == node->ne[2] && v->nb[1] == node->nb[2];
+            }
+            for (int64_t k = 1; k < nu && ok; k++) {
+                const int idx = (int) (node_n + nu + k);
+                const struct ggml_tensor * a = cgraph->nodes[idx];
+                const struct ggml_tensor * prev = k == 1 ? cgraph->nodes[node_n + 1] : cgraph->nodes[idx - 1];
+                ok = a->op == GGML_OP_ADD && a->type == GGML_TYPE_F32 && a->src[0] == prev && a->src[1] == cgraph->nodes[node_n + 1 + k] &&
+                     (k == nu - 1 || (ggml_node_get_use_count(cgraph, idx) == 1 && !(a->flags & GGML_TENSOR_FLAG_OUTPUT)));
+            }
+            struct ggml_tensor * dst = ok ? cgraph->nodes[node_n + 2*nu - 1] : NULL;
+            if (ok) {
+                // the output must not overlap what other threads still read
+                const char * d0 = dst->data, * d1 = d0 + ggml_nbytes(dst);
+                const char * e0 = E->data, * e1 = e0 + ggml_nbytes(E), * w0 = W->data, * w1 = w0 + ggml_nbytes(W);
+                ok = dst->nb[0] == sizeof(float) && !(d0 < e1 && e0 < d1) && !(d0 < w1 && w0 < d1);
+            }
+            if (ok) {
+                const int64_t ne0 = E->ne[0], T = E->ne[2];
+                const int64_t dr = (T + params->nth - 1) / params->nth, t0 = MIN(T, dr * params->ith), t1 = MIN(T, t0 + dr);
+                for (int64_t t = t0; t < t1; t++) {
+                    float w[64];
+                    for (int64_t k = 0; k < nu; k++) w[k] = *(const float *) ((const char *) W->data + k*W->nb[1] + t*W->nb[2]);
+                    const char * et = (const char *) E->data + t*E->nb[2];
+                    float * y = (float *) ((char *) dst->data + t*dst->nb[1]);
+                    int64_t j = 0;
+#if defined(__AVX512F__)
+                    for (; j + 16 <= ne0; j += 16) {
+                        __m512 acc = _mm512_mul_ps(_mm512_set1_ps(w[0]), _mm512_loadu_ps((const float *) et + j));
+                        for (int64_t k = 1; k < nu; k++) {
+                            acc = _mm512_fmadd_ps(_mm512_set1_ps(w[k]), _mm512_loadu_ps((const float *) (et + k*E->nb[1]) + j), acc);
+                        }
+                        _mm512_storeu_ps(y + j, acc);
+                    }
+#endif
+                    for (; j < ne0; j++) {
+                        float acc = 0.0f;
+                        for (int64_t k = 0; k < nu; k++) acc += w[k] * ((const float *) (et + k*E->nb[1]))[j];
+                        y[j] = acc;
+                    }
+                }
+                return (int) (2*nu - 1);
+            }
+        }
+    }
+
     if (node->op == GGML_OP_ADD) {
         // chain of same-shape f32 ADDs accumulating into one tensor (MoE expert sum): one pass, one barrier
         enum ggml_op ops[16] = { GGML_OP_ADD };
