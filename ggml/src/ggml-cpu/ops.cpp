@@ -11628,6 +11628,46 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
     const int ith = params->ith;
     const int nth = params->nth;
 
+#if defined(__AVX512F__)
+    // contiguous rows: vectorized over chunks of 256 elements (vector sigmoid), items = tokens x chunks
+    // GGML_CPU_HC_VEC=0 keeps the scalar loop (A/B: hcvec)
+    static const int hc_vec = getenv("GGML_CPU_HC_VEC") ? atoi(getenv("GGML_CPU_HC_VEC")) : 1;
+    if (ggml_cpu_ab_pick("hcvec", hc_vec) && nbx0 == sizeof(float) && nbd0 == sizeof(float) && (!gated || nbw0 == sizeof(float))) {
+        const int64_t CH = 256, nch = (n_embd + CH - 1) / CH;
+        for (int64_t item = ith; item < n_tokens * nch; item += nth) {
+            const int64_t it = item / nch, c0 = (item % nch) * CH, c1 = MIN(c0 + CH, n_embd);
+            float * y = (float *) ((char *) dst->data + it*nbd1);
+            int64_t i0 = c0;
+            for (; i0 + 16 <= c1; i0 += 16) {
+                __m512 sum = _mm512_setzero_ps();
+                for (int64_t ih = 0; ih < hc; ++ih) {
+                    const __m512 xv = _mm512_loadu_ps((const float *) ((const char *) x->data + ih*nbx1 + it*nbx2) + i0);
+                    __m512 wv;
+                    if (gated) {
+                        const __m512 gv = _mm512_loadu_ps((const float *) ((const char *) weights->data + ih*nbw1 + it*nbw2) + i0);
+                        wv = _mm512_div_ps(_mm512_set1_ps(1.0f), _mm512_add_ps(_mm512_set1_ps(1.0f), ggml_v_expf(_mm512_sub_ps(_mm512_setzero_ps(), gv))));
+                    } else {
+                        wv = _mm512_set1_ps(*(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1));
+                    }
+                    sum = _mm512_fmadd_ps(xv, wv, sum);
+                }
+                _mm512_storeu_ps(y + i0, _mm512_mul_ps(_mm512_set1_ps(scale), sum));
+            }
+            for (; i0 < c1; ++i0) {
+                float sum = 0.0f;
+                for (int64_t ih = 0; ih < hc; ++ih) {
+                    const float xv = *(const float *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2);
+                    const float wv = gated ? 1.0f / (1.0f + expf(-*(const float *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2)))
+                                           : *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+                    sum += xv * wv;
+                }
+                y[i0] = scale * sum;
+            }
+        }
+        return;
+    }
+#endif
+
     const int64_t nr  = n_embd * n_tokens;
     const int64_t dr  = (nr + nth - 1) / nth;
     const int64_t ir0 = dr * ith;
@@ -11719,6 +11759,32 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
 
     const int ith = params->ith;
     const int nth = params->nth;
+
+#if defined(__AVX512F__)
+    // contiguous rows: vectorized over chunks of 256 elements, items = (token, stream) x chunks
+    static const int hc_vec = getenv("GGML_CPU_HC_VEC") ? atoi(getenv("GGML_CPU_HC_VEC")) : 1;
+    if (ggml_cpu_ab_pick("hcvec", hc_vec) && nbx0 == sizeof(float) && nbr0 == sizeof(float) && nbd0 == sizeof(float)) {
+        const int64_t CH = 256, nch = (n_embd + CH - 1) / CH;
+        for (int64_t item = ith; item < n_tokens * hc * nch; item += nth) {
+            const int64_t row = item / nch, c0 = (item % nch) * CH, c1 = MIN(c0 + CH, n_embd);
+            const int64_t idst = row % hc, it = row / hc;
+            const float * xr = (const float *) ((const char *) x->data + it*nbx1);
+            float * y = (float *) ((char *) dst->data + idst*nbd1 + it*nbd2);
+            const float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+            for (int64_t i0 = c0; i0 < c1; ++i0) y[i0] = xr[i0] * pv;
+            if (comb) {
+                for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                    const float cv = *(const float *) ((const char *) comb->data + idst*nbc0 + isrc*nbc1 + it*nbc2);
+                    ggml_vec_mad_f32((int) (c1 - c0), y + c0, (const float *) ((const char *) residual->data + isrc*nbr1 + it*nbr2) + c0, cv);
+                }
+            } else {
+                const float * rr = (const float *) ((const char *) residual->data + idst*nbr1 + it*nbr2);
+                for (int64_t i0 = c0; i0 < c1; ++i0) y[i0] += rr[i0];
+            }
+        }
+        return;
+    }
+#endif
 
     const int64_t nr  = n_embd * hc * n_tokens;
     const int64_t dr  = (nr + nth - 1) / nth;
