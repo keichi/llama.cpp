@@ -1,4 +1,8 @@
 #include "unary-ops.h"
+#include "vec.h"
+
+#include <cstdlib>
+#include <type_traits>
 
 static inline float op_abs(float x) {
     return fabsf(x);
@@ -102,7 +106,22 @@ static inline void vec_unary_op(int64_t n, dst_t * y, const src0_t * x) {
     constexpr auto src0_to_f32 = type_conversion_table<src0_t>::to_f32;
     constexpr auto f32_to_dst  = type_conversion_table<dst_t >::from_f32;
 
-    for (int i = 0; i < n; i++) {
+    int i = 0;
+#if defined(__AVX512F__)
+    // f32 sigmoid 16 at a time with the vector exp (qwen4exp GDN output gate [128, 48, T]: 1.3 ms per call scalar).
+    // GGML_CPU_SIGMOID_VEC=0 keeps the scalar loop (A/B: sigvec)
+    if constexpr (op == op_sigmoid && std::is_same_v<src0_t, float> && std::is_same_v<dst_t, float>) {
+        static const int env = getenv("GGML_CPU_SIGMOID_VEC") ? atoi(getenv("GGML_CPU_SIGMOID_VEC")) : 1;
+        if (ggml_cpu_ab_pick("sigvec", env)) {
+            const __m512 one = _mm512_set1_ps(1.0f);
+            for (; i + 16 <= n; i += 16) {
+                const __m512 e = ggml_v_expf(_mm512_sub_ps(_mm512_setzero_ps(), _mm512_loadu_ps(x + i)));
+                _mm512_storeu_ps(y + i, _mm512_div_ps(one, _mm512_add_ps(one, e)));
+            }
+        }
+    }
+#endif
+    for (; i < n; i++) {
         y[i] = f32_to_dst(op(src0_to_f32(x[i])));
     }
 }
