@@ -11653,6 +11653,8 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
         return _mm512_reduce_add_ps(acc);
     };
 
+    static const int gdn_dbg = getenv("GGML_CPU_GDN_DBG") ? atoi(getenv("GGML_CPU_GDN_DBG")) : 0;
+    const int64_t tp0 = gdn_dbg ? ggml_time_us() : 0;
     // phase 1: per (seq, head, chunk)
     {
         const int64_t n1 = NS * H * nch;
@@ -11700,7 +11702,9 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
             }
         }
     }
+    const int64_t tp1 = gdn_dbg ? ggml_time_us() : 0;
     ggml_barrier(params->threadpool);
+    const int64_t tp2 = gdn_dbg ? ggml_time_us() : 0;
 
     // phase 2: per (seq, head, 16 v columns)
     const int64_t nj = D / 16, n2 = NS * H * nj;
@@ -11797,6 +11801,10 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
             const int64_t slot = T - 1 - t;
             if (slot < K) store_state(slot);
         }
+    }
+    if (gdn_dbg && (params->ith == 0 || params->ith == params->nth - 1)) {
+        fprintf(stderr, "gdnchunk ith=%d phase1 %lld wait %lld phase2 %lld us (items %lld)\n", params->ith, (long long) (tp1 - tp0),
+            (long long) (tp2 - tp1), (long long) (ggml_time_us() - tp2), (long long) (b1 - b0));
     }
     return true;
 }
