@@ -2454,8 +2454,15 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
         const size_t row_size_A = K / blck_size * sizeof(vec_dot_type);
         desired_wsize = n_batch * M * row_size_A;
         if (M > 1 && n_batch == 1) {
-            // bf16 prefill path (amx_mm_bf16): A converted to bf16, rows padded to 32
-            desired_wsize = std::max(desired_wsize, (size_t) GGML_PAD(M, 32) * K * sizeof(ggml_bf16_t));
+            // bf16 prefill path (amx_mm_bf16): A converted to bf16, rows padded to 32; few 32-col strips also
+            // split K, with partial sums for up to 256 / strips slices
+            const int64_t Mp = GGML_PAD(M, 32), nbc = dst->ne[0] / 32;
+            size_t need = (size_t) Mp * K * sizeof(ggml_bf16_t);
+            if (nbc > 0 && nbc < 64) {
+                const int64_t ks = std::max<int64_t>(1, std::min<int64_t>(K / 32 / 4, 256 / nbc));
+                need = GGML_PAD(need, 64) + (size_t) ks * Mp * dst->ne[0] * sizeof(float);
+            }
+            desired_wsize = std::max(desired_wsize, need);
         }
         if (M == 1 && n_batch == 1) {
             // split-K partial sums of the barrier-free M=1 path (amx_mm1_nb): at most KB/8 slices
@@ -2601,6 +2608,66 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     ggml_barrier(params->threadpool);
 
     const int NBc = N / 32, MB = Mp / 32;
+
+    // few strips (qwen4exp hc down: K 10240 -> 320 cols = 10 strips): split K so that each slice of a strip is
+    // dequantized once, instead of row chunks that dequantize the whole strip again each; partial sums are reduced
+    // after a barrier. GGML_AMX_BF16_SPLITK=0 disables
+    static const int splitk_env = getenv("GGML_AMX_BF16_SPLITK") ? atoi(getenv("GGML_AMX_BF16_SPLITK")) : 1;
+    if (splitk_env && NBc < 64 && 2 * NBc < params->nth) {
+        const int KS = std::max(1, std::min(std::min(KB / 4, 256 / NBc), params->nth / NBc));
+        float * P = (float *) ((char *) params->wdata + GGML_PAD((size_t) Mp * K * sizeof(ggml_bf16_t), 64));
+        GGML_ASSERT(params->wsize >= GGML_PAD((size_t) Mp * K * sizeof(ggml_bf16_t), 64) + (size_t) KS * Mp * N * sizeof(float));
+        int ib, ie;
+        balance211(NBc * KS, params->nth, params->ith, ib, ie);
+        if (ib < ie) {
+            amx_tile_config_bf16();
+            thread_local std::vector<ggml_bf16_t> Bs;
+            if (Bs.size() < (size_t) 2 * KB * 512) Bs.resize((size_t) 2 * KB * 512);
+            for (int i = ib; i < ie; ++i) {
+                const int cb = i / KS, ks = i % KS;
+                const int kb0 = (int) ((int64_t) ks * KB / KS), kb1 = (int) ((int64_t) (ks + 1) * KB / KS), nkb = kb1 - kb0;
+                for (int t = 0; t < 2; ++t) {
+                    for (int kb = kb0; kb < kb1; ++kb) {
+                        amx_dequant_q8_0_tile_bf16(Bs.data() + ((size_t) t * nkb + (kb - kb0)) * 512,
+                            (const char *) src0->data + PACKED_INDEX(cb * 2 + t, kb, KB, TILE_SIZE));
+                    }
+                }
+                float * Pk = P + (size_t) ks * Mp * N + cb * 32;
+                for (int mb = 0; mb < MB; ++mb) {
+                    const int r = mb * 32;
+                    _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
+                    for (int kb = kb0; kb < kb1; ++kb) {
+                        _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
+                        _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
+                        _tile_loadd(0, Bs.data() + (size_t) (kb - kb0) * 512, 64);
+                        _tile_loadd(1, Bs.data() + ((size_t) nkb + (kb - kb0)) * 512, 64);
+                        _tile_dpbf16ps(4, 2, 0);
+                        _tile_dpbf16ps(5, 3, 0);
+                        _tile_dpbf16ps(6, 2, 1);
+                        _tile_dpbf16ps(7, 3, 1);
+                    }
+                    _tile_stored(4, Pk + (size_t) r * N, N * sizeof(float));
+                    _tile_stored(5, Pk + (size_t) (r + 16) * N, N * sizeof(float));
+                    _tile_stored(6, Pk + (size_t) r * N + 16, N * sizeof(float));
+                    _tile_stored(7, Pk + (size_t) (r + 16) * N + 16, N * sizeof(float));
+                }
+            }
+        }
+        ggml_barrier(params->threadpool);
+        // reduce the KS slices in order (deterministic)
+        int rb, re;
+        balance211(M, params->nth, params->ith, rb, re);
+        for (int m = rb; m < re; ++m) {
+            float * y = (float *) dst->data + (size_t) m * ldc;
+            for (int n = 0; n < N; n += 16) {
+                __m512 acc = _mm512_loadu_ps(P + (size_t) m * N + n);
+                for (int k = 1; k < KS; ++k) acc = _mm512_add_ps(acc, _mm512_loadu_ps(P + ((size_t) k * Mp + m) * N + n));
+                _mm512_storeu_ps(y + n, acc);
+            }
+        }
+        return;
+    }
+
     const int MC = std::max(1, std::min(MB, (2 * params->nth + NBc - 1) / NBc));  // row chunks per strip
     int ib, ie;
     balance211(NBc * MC, params->nth, params->ith, ib, ie);
