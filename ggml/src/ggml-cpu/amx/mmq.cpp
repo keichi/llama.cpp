@@ -2589,6 +2589,16 @@ static inline void amx_dequant_q8_0_tile_bf16(ggml_bf16_t * RESTRICT out, const 
 // per thread, and K is processed in chunks of 8 blocks (256), so the thread's A rows, B strips and C partial sums for a
 // chunk all stay in L2 and A and B are each read once. Used for M >= 32 when the weight fits GGML_AMX_BF16_2D_MB
 // (default 192) MiB. GGML_AMX_BF16_2D=0 disables (A/B: bf16_2d)
+// CLDEMOTE the lines of a just written buffer from this core's L2 to the shared L3: the matmul then reads A rows
+// written by other threads from L3 instead of snooping them out of the writers' L2 (router A: 3-4 GB/s per thread).
+// GGML_AMX_DEMOTE=0 disables (A/B: demote)
+__attribute__((target("cldemote"))) static inline void amx_demote(const void * p, size_t bytes) {
+    static const int env = getenv("GGML_AMX_DEMOTE") ? atoi(getenv("GGML_AMX_DEMOTE")) : 1;
+    if (!ggml_cpu_ab_pick("demote", env)) return;
+    const char * c = (const char *) ((uintptr_t) p & ~(uintptr_t) 63), * e = (const char *) p + bytes;
+    for (; c < e; c += 64) _cldemote(c);
+}
+
 // work-buffer ring shared by the prefill matmul paths: each call puts its data right after the previous call's.
 // Writing where the previous matmul's A was is slow: every thread read it, so every core holds a copy that the
 // write must invalidate first (bf16 A conversion of hc_ffn_down after ssm_out 2.6 ms, in a fresh place 0.12 ms).
@@ -2783,6 +2793,7 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
                 _mm512_storeu_si512((__m512i *) (a + k), (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(x + k + 16), _mm512_loadu_ps(x + k)));
             }
             for (; k < K; ++k) a[k] = GGML_FP32_TO_BF16(x[k]);
+            amx_demote(a, (size_t) K * sizeof(ggml_bf16_t));
         }
         if (nt) _mm_sfence();
     }
@@ -3654,6 +3665,7 @@ static void amx_mm_bf16_multi(const ggml_compute_params * params, struct ggml_te
             for (int k = 0; k < K; k += 32) {
                 _mm512_storeu_si512((__m512i *) (a + k), (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(x + k + 16), _mm512_loadu_ps(x + k)));
             }
+            amx_demote(a, (size_t) K * sizeof(ggml_bf16_t));
         }
     }
     ggml_barrier(params->threadpool);
@@ -4535,6 +4547,8 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
                 _mm512_storeu_si512((__m512i *) (al + k), (__m512i) _mm512_cvtne2ps_pbh(
                     _mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w))));
             }
+            amx_demote(ah, (size_t) K * sizeof(ggml_bf16_t));
+            amx_demote(al, (size_t) K * sizeof(ggml_bf16_t));
         }
         if (dbg) c2 = ggml_time_us();
         ggml_barrier(params->threadpool);
