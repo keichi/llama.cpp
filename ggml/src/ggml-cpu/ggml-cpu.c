@@ -3099,15 +3099,26 @@ static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_in
 // adjacent matmuls sharing their input (ffn gate/up, shared-expert gate/up) computed as one op, like a merged
 // w13 weight: one quantization, one barrier, work items over both. GGML_CPU_SIBLINGS=0 disables (A/B: siblings)
 static int ggml_cpu_siblings_env = -1;
+static bool ggml_cpu_node_big(const struct ggml_tensor * n);
 static int ggml_cpu_sibling_count(const struct ggml_cgraph * g, int i) {
 #if defined(__AMX_INT8__) && defined(__AVX512VNNI__)
     if (ggml_cpu_siblings_env < 0) { const char * e = getenv("GGML_CPU_SIBLINGS"); ggml_cpu_siblings_env = e ? atoi(e) : 1; }
     struct ggml_tensor * a = g->nodes[i];
     if ((a->op != GGML_OP_MUL_MAT && a->op != GGML_OP_MUL_MAT_ID) || i + 1 >= g->n_nodes) return 1;
     if (!ggml_cpu_ab_pick("siblings", ggml_cpu_siblings_env)) return 1;
-    struct ggml_tensor * d[2] = { a, g->nodes[i + 1] };
-    if ((d[1]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || d[1]->op != a->op || d[1]->src[1] != a->src[1]) return 1;
-    return ggml_cpu_amx_siblings_ok(d, 2) ? 2 : 1;
+    // up to 4 (q/k/v, gate/up, qkv/z)
+    int n = 1;
+    while (n < 4 && i + n < g->n_nodes) {
+        struct ggml_tensor * b = g->nodes[i + n];
+        if ((b->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || b->op != a->op || b->src[1] != a->src[1]) break;
+        // thread groups: a run must be all big or all small, or the groups would disagree on barriers
+        if (ggml_cpu_node_big(b) != ggml_cpu_node_big(a)) break;
+        struct ggml_tensor * d[4];
+        for (int k = 0; k <= n; k++) d[k] = g->nodes[i + k];
+        if (!ggml_cpu_amx_siblings_ok(d, n + 1)) break;
+        n++;
+    }
+    return n;
 #else
     GGML_UNUSED(g); GGML_UNUSED(i);
     return 1;
@@ -3127,10 +3138,10 @@ static int ggml_cpu_try_fuse_ops(
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
 #if defined(__AMX_INT8__) && defined(__AVX512VNNI__)
-    if (ggml_cpu_sibling_count(cgraph, node_n) == 2) {
-        struct ggml_tensor * d[2] = { node, cgraph->nodes[node_n + 1] };
-        ggml_cpu_amx_siblings(params, d, 2);
-        return 1;
+    const int nsib = ggml_cpu_sibling_count(cgraph, node_n);
+    if (nsib > 1) {
+        ggml_cpu_amx_siblings(params, cgraph->nodes + node_n, nsib);
+        return nsib - 1;
     }
 #endif
 
@@ -3378,9 +3389,8 @@ static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct 
                     struct ggml_compute_params ps = params;
                     ps.nth = ggml_cpu_small_now;
                     ggml_cpu_grp = 3;
-                    if (nsib == 2) {
-                        struct ggml_tensor * d[2] = { node, cgraph->nodes[node_n + 1] };
-                        ggml_cpu_amx_siblings(&ps, d, 2);
+                    if (nsib > 1) {
+                        ggml_cpu_amx_siblings(&ps, cgraph->nodes + node_n, nsib);
                     } else {
                         ggml_compute_forward(&ps, node);
                     }
