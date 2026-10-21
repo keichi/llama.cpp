@@ -2587,6 +2587,20 @@ static inline void amx_dequant_q8_0_tile_bf16(ggml_bf16_t * RESTRICT out, const 
 // per thread, and K is processed in chunks of 8 blocks (256), so the thread's A rows, B strips and C partial sums for a
 // chunk all stay in L2 and A and B are each read once. Used for M >= 32 when the weight fits GGML_AMX_BF16_2D_MB
 // (default 192) MiB. GGML_AMX_BF16_2D=0 disables (A/B: bf16_2d)
+// work-buffer ring shared by the prefill matmul paths: each call puts its data right after the previous call's.
+// Writing where the previous matmul's A was is slow: every thread read it, so every core holds a copy that the
+// write must invalidate first (bf16 A conversion of hc_ffn_down after ssm_out 2.6 ms, in a fresh place 0.12 ms).
+// All threads call amx_ring_get at entry (same offset), thread 0 calls amx_ring_commit after a barrier.
+static std::atomic<size_t> amx_ring_pos{0};
+static inline size_t amx_ring_get(const ggml_compute_params * params, size_t need) {
+    size_t off = amx_ring_pos.load(std::memory_order_relaxed);
+    if (off + need > params->wsize) off = 0;
+    return off;
+}
+static inline void amx_ring_commit(const ggml_compute_params * params, size_t off, size_t need) {
+    if (params->ith == 0) amx_ring_pos.store(off + GGML_PAD(need, 4096), std::memory_order_relaxed);
+}
+
 static bool amx_mm_bf16_2d(const ggml_compute_params * params, struct ggml_tensor * dst, const ggml_bf16_t * A, int Mp) {
     const struct ggml_tensor * src0 = dst->src[0];
     const int M = dst->ne[1], N = dst->ne[0], K = src0->ne[0];
@@ -2686,12 +2700,10 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     // conversion 2.6 ms vs 0.3 ms). GGML_AMX_BF16_PINGPONG=0 disables (A/B: bf16pp)
     // GGML_AMX_BF16_PINGPONG=2 (default): ring over the whole work buffer, each A right after the previous one
     static std::atomic<int> a_region{0};
-    static std::atomic<size_t> a_ring{0};
     static const int pp_env = getenv("GGML_AMX_BF16_PINGPONG") ? atoi(getenv("GGML_AMX_BF16_PINGPONG")) : 2;
     const size_t a_off = GGML_PAD((size_t) Mp * K * sizeof(ggml_bf16_t), 4096);
     const int region = a_region.load(std::memory_order_relaxed);
-    size_t ring_off = a_ring.load(std::memory_order_relaxed);
-    if (ring_off + a_off > params->wsize) ring_off = 0;
+    const size_t ring_off = amx_ring_get(params, a_off);
     const int pp_mode = ggml_cpu_ab_pick("bf16pp", pp_env) ? pp_env : 0;
     const bool pingpong = pp_mode && params->wsize >= 2 * a_off &&
         !(getenv("GGML_AMX_BF16_2D") && atoi(getenv("GGML_AMX_BF16_2D"))) &&
@@ -2777,7 +2789,7 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     // every thread has read a_region by now
     if (pingpong && params->ith == 0) {
         a_region.store(region ^ 1, std::memory_order_relaxed);
-        a_ring.store(ring_off + a_off, std::memory_order_relaxed);
+        if (pp_mode >= 2) amx_ring_commit(params, ring_off, a_off);
     }
     if (pt.on) pt.t2 = ggml_time_us();
 
@@ -3573,13 +3585,17 @@ static bool amx_mmid_rows(const ggml_compute_params * params, struct ggml_tensor
         const int row_size_A = KB * sizeof(vec_dot_type);
         const size_t packed_size = (size_t) N * get_row_size<type, blck_size>(K);
         const amx_mmid_layout L = amx_mmid_get_layout(dsts[0], row_size_A);
-        char    * wdata  = (char *) params->wdata;
+        // work buffer from the shared ring (see amx_ring_get); GGML_AMX_MMID_RING=0 keeps offset 0 (A/B: mmidring)
+        static const int ring_env = getenv("GGML_AMX_MMID_RING") ? atoi(getenv("GGML_AMX_MMID_RING")) : 1;
+        const bool ring = ggml_cpu_ab_pick("mmidring", ring_env) != 0;
+        const size_t ring_off = ring ? amx_ring_get(params, L.total) : 0;
+        char    * wdata  = (char *) params->wdata + ring_off;
         char    * qa     = wdata + L.qa;
         int32_t * counts = (int32_t *) (wdata + L.counts);
         int32_t * offs   = (int32_t *) (wdata + L.offs);
         int32_t * rows   = (int32_t *) (wdata + L.rows);
         int64_t * items  = (int64_t *) (wdata + L.items);
-        GGML_ASSERT(params->wsize >= L.total);
+        GGML_ASSERT(params->wsize >= ring_off + L.total);
         const int NB = N / 32;
         auto vnni_rows = [&](int m) { return m == 1 || (m <= 4 && TYPE == GGML_TYPE_Q8_0); };
 
@@ -3607,6 +3623,7 @@ static bool amx_mmid_rows(const ggml_compute_params * params, struct ggml_tensor
             }
         }
         ggml_barrier(params->threadpool);
+        if (ring) amx_ring_commit(params, ring_off, L.total);  // every thread has its wdata pointer
 
         parallel_for_ggml(params, R, [&](int begin, int end) {
             for (int r = begin; r < end; ++r) {
