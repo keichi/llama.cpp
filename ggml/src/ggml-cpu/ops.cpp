@@ -11777,14 +11777,22 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
                 }
                 for (int u = 0; u < 4; ++u) _mm512_storeu_ps(attn + ((sq * T + t0 + r + u) * H + h) * D + j0, _mm512_mul_ps(_mm512_set1_ps(scale), o[u]));
             }
-            // state update, 4 rows of the state block at a time
+            // state update, 4 rows of the state block at a time. GGML_CPU_GDN_LOCALKT=1 (default): the decayed k is
+            // taken from the k rows (read here anyway) instead of phase 1's copy written by another thread
+            static const int localkt = getenv("GGML_CPU_GDN_LOCALKT") ? atoi(getenv("GGML_CPU_GDN_LOCALKT")) : 1;
+            if (localkt) {
+                // fold the decay exp(G_{C-1} - G_s) into D: S += sum_s k_s (e_s D_s)
+                for (int64_t s3 = 0; s3 < C; ++s3) {
+                    _mm512_storeu_ps(Dm + s3 * 16, _mm512_mul_ps(_mm512_set1_ps(gam[C - 1] / gam[s3]), _mm512_loadu_ps(Dm + s3 * 16)));
+                }
+            }
             const __m512 gc = _mm512_set1_ps(gam[C - 1]);
             for (int64_t i = 0; i < D; i += 4) {
                 __m512 sr[4];
                 for (int u = 0; u < 4; ++u) sr[u] = _mm512_mul_ps(gc, _mm512_loadu_ps(Sb + (i + u) * 16));
                 for (int64_t s3 = 0; s3 < C; ++s3) {
                     const __m512 dv = _mm512_loadu_ps(Dm + s3 * 16);
-                    const float * kt = Kt + s3 * D + i;
+                    const float * kt = localkt ? krow(sq, h, t0 + s3) + i : Kt + s3 * D + i;
                     for (int u = 0; u < 4; ++u) sr[u] = _mm512_fmadd_ps(_mm512_set1_ps(kt[u]), dv, sr[u]);
                 }
                 for (int u = 0; u < 4; ++u) _mm512_storeu_ps(Sb + (i + u) * 16, sr[u]);
