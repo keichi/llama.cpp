@@ -10123,7 +10123,7 @@ static void ggml_compute_forward_ssm_conv_f32(
 #if defined(__AVX512F__)
     // many tokens: per channel row, 16 consecutive outputs from contiguous loads of the sliding window, scattered
     // into the [d_inner, n_t] output (same summation order as below, but fused multiply-adds). GGML_CPU_CONV_VEC=0 (A/B: conv_v)
-    static const int conv_vec = getenv("GGML_CPU_CONV_VEC") ? atoi(getenv("GGML_CPU_CONV_VEC")) : 1;
+    static const int conv_vec = getenv("GGML_CPU_CONV_VEC") ? atoi(getenv("GGML_CPU_CONV_VEC")) : 0;  // no measurable gain
     if (n_t >= 16 && nc <= 8 && dst->nb[0] == sizeof(float) && dst->nb[1] / sizeof(float) * 15 < INT32_MAX &&
         ggml_cpu_ab_pick("conv_v", conv_vec)) {
         const __m512i oidx = _mm512_mullo_epi32(_mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
