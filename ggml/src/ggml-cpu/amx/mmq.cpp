@@ -2739,12 +2739,13 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
             for (int e = 0; e < E; ++e) {
                 n_vnni += counts[e] > 0 && vnni_rows(counts[e]);
             }
-            *bn_v = 64;
+            *bn_v = 16;
             if (bn_env > 0) {
                 *bn_v = bn_env;
             } else if (n_vnni > 0) {
                 int64_t best = INT64_MAX;
-                for (int bn : { 64, 32, 16 }) {
+                // ties go to the narrower block: measured 19.4 (16) vs 17.3 (64) t/s decode at 32 threads
+                for (int bn : { 16, 32, 64 }) {
                     if (N % bn) continue;
                     const int64_t cost = div_up((int64_t) n_vnni * (N / bn), (int64_t) params->nth) * bn;
                     if (cost < best) { best = cost; *bn_v = bn; }
