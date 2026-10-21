@@ -580,6 +580,7 @@ static _Thread_local int ggml_cpu_solo = 0;
 static _Thread_local int ggml_cpu_grp = 0;
 static int ggml_cpu_grp_a = -1;
 static int ggml_cpu_grp_now = 0, ggml_cpu_elide_now = 0;  // per graph (A/B may switch them)
+static long ggml_cpu_big_now = 0;
 struct ggml_cpu_gbar { _Alignas(64) atomic_int count; _Alignas(64) atomic_int phase; };
 static struct ggml_cpu_gbar ggml_cpu_gbar[2];
 static void ggml_cpu_gbarrier(struct ggml_cpu_gbar * b, int n) {
@@ -3301,12 +3302,12 @@ static void ggml_cpu_ab_dump(void) {
 
 static bool ggml_cpu_node_big(const struct ggml_tensor * n) {
     if (n->op == GGML_OP_MUL_MAT) {
-        return ggml_nbytes(n->src[0]) >= (size_t) ggml_cpu_big_bytes;
+        return ggml_nbytes(n->src[0]) >= (size_t) ggml_cpu_big_now;
     }
     if (n->op == GGML_OP_MUL_MAT_ID) {
         const struct ggml_tensor * ids = n->src[2];
         const int64_t used = MIN(ids->ne[0] * ids->ne[1], n->src[0]->ne[2]);
-        return (size_t) (ggml_nbytes(n->src[0]) / n->src[0]->ne[2] * used) >= (size_t) ggml_cpu_big_bytes;
+        return (size_t) (ggml_nbytes(n->src[0]) / n->src[0]->ne[2] * used) >= (size_t) ggml_cpu_big_now;
     }
     return false;
 }
@@ -3766,7 +3767,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     }
     const bool ab_count = ggml_cpu_ab_feat && cgraph->n_nodes >= 1000;
     const double ab_t0 = ab_count ? opprof_now() : 0;
-    ggml_cpu_grp_now   = ggml_cpu_ab_pick("group", 1) ? ggml_cpu_grp_a : 0;
+    // group A/B: "off" keeps the groups but treats no node as big, i.e. only the first A threads work
+    ggml_cpu_grp_now   = ggml_cpu_grp_a;
+    ggml_cpu_big_now   = ggml_cpu_ab_pick("group", 1) ? ggml_cpu_big_bytes : LONG_MAX;
     ggml_cpu_elide_now = ggml_cpu_ab_pick("elide", ggml_cpu_elide);
     if (ggml_cpu_elide_now) ggml_cpu_elide_prepare(cgraph);
     if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") != NULL; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); } }
