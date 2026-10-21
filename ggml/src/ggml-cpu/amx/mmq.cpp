@@ -2942,7 +2942,7 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
                 for (int rr = 0; rr < 32; ++rr) {
                     const ggml_bf16_t * src = A + (size_t) (r + rr) * K;
                     for (int kb = 0; kb < KB; ++kb) {
-                        _mm512_store_si512((__m512i *) (Apk.data() + ((size_t) kb * 32 + rr) * 32), _mm512_loadu_si512((const __m512i *) (src + kb * 32)));
+                        _mm512_storeu_si512((__m512i *) (Apk.data() + ((size_t) kb * 32 + rr) * 32), _mm512_loadu_si512((const __m512i *) (src + kb * 32)));
                     }
                 }
                 Ab = Apk.data();
