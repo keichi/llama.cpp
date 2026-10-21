@@ -3329,15 +3329,25 @@ static int ggml_cpu_try_fuse_ops(
 #include <time.h>
 #define OPPROF_N (GGML_OP_COUNT + GGML_UNARY_OP_COUNT + 1)
 static int    opprof_on = -1;
-static double opprof_comp[OPPROF_N], opprof_tot[OPPROF_N];
+static double opprof_comp[OPPROF_N], opprof_tot[OPPROF_N], opprof_bytes[OPPROF_N];
 static long   opprof_cnt[OPPROF_N];
+// bytes of a node's output and activation inputs (weights in extra buffers such as AMX are left out)
+static double opprof_node_bytes(const struct ggml_tensor * n) {
+    double b = (double) ggml_nbytes(n);
+    for (int i = 0; i < GGML_MAX_SRC && n->src[i]; i++) {
+        const struct ggml_tensor * s = n->src[i];
+        if (s->buffer && ggml_backend_buffer_get_usage(s->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) continue;
+        b += (double) ggml_nbytes(s);
+    }
+    return b;
+}
 static double opprof_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
 static void opprof_dump(void) {
     double all = 0; for (int i = 0; i < OPPROF_N; i++) all += opprof_tot[i];
-    fprintf(stderr, "\n==== opprof (thread 0) total %.3f s ====\n%-24s %10s %10s %10s %6s\n", all, "op", "count", "comp_s", "tot_s", "%");
+    fprintf(stderr, "\n==== opprof (thread 0) total %.3f s ====\n%-24s %10s %10s %10s %6s %9s\n", all, "op", "count", "comp_s", "tot_s", "%", "act_GB/s");
     for (int i = 0; i < OPPROF_N; i++) if (opprof_cnt[i])
-        fprintf(stderr, "%-24s %10ld %10.3f %10.3f %6.1f\n", i < GGML_OP_COUNT ? ggml_op_name(i) : i == OPPROF_N - 1 ? "(solo-seg barrier)" : ggml_unary_op_name(i - GGML_OP_COUNT),
-                opprof_cnt[i], opprof_comp[i], opprof_tot[i], 100 * opprof_tot[i] / all);
+        fprintf(stderr, "%-24s %10ld %10.3f %10.3f %6.1f %9.1f\n", i < GGML_OP_COUNT ? ggml_op_name(i) : i == OPPROF_N - 1 ? "(solo-seg barrier)" : ggml_unary_op_name(i - GGML_OP_COUNT),
+                opprof_cnt[i], opprof_comp[i], opprof_tot[i], 100 * opprof_tot[i] / all, opprof_comp[i] > 0 ? opprof_bytes[i] / opprof_comp[i] / 1e9 : 0.0);
 }
 #define OPPROF_W 512
 static char   opprof_wname[OPPROF_W][96];
@@ -3670,7 +3680,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 ggml_barrier(state->threadpool);
             }
         }
-        if (prof) { opprof_comp[pk] += pt1 - pt0; opprof_tot[pk] += opprof_now() - pt0; opprof_cnt[pk]++;
+        if (prof) { opprof_comp[pk] += pt1 - pt0; opprof_tot[pk] += opprof_now() - pt0; opprof_cnt[pk]++; opprof_bytes[pk] += opprof_node_bytes(node);
             if (pw >= 0) { opprof_wcomp[pw] += pt1 - pt0; opprof_wtot[pw] += opprof_now() - pt0; opprof_wcnt[pw]++; } }
     }
 

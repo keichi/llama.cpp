@@ -2685,7 +2685,7 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     static const int tme = getenv("GGML_AMX_BF16_TIME") ? atoi(getenv("GGML_AMX_BF16_TIME")) : 0;
     struct phase_timer {
         int on, ith; int64_t t0, t1 = 0, t2 = 0; int K, N; const char * w; const char * x; int64_t xnb1; const char * xop; const char * xop0;
-        long flt0 = 0, flt1 = 0;
+        long flt0 = 0, flt1 = 0; int xnode[4] = {-9, -9, -9, -9};
         static long minflt() {
 #if defined(__linux__)
             struct rusage ru;
@@ -2696,13 +2696,23 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
 #endif
         }
         ~phase_timer() {
-            if (on) fprintf(stderr, "bf16time ith=%d K=%d N=%d conv %lld wait %lld rest %lld w=%s x=%s xnb1=%lld xop=%s<-%s convflt %ld\n", ith, K, N,
-                (long long) (t1 - t0), (long long) (t2 - t1), (long long) (ggml_time_us() - t2), w, x, (long long) xnb1, xop, xop0, flt1 - flt0);
+            if (on) fprintf(stderr, "bf16time ith=%d K=%d N=%d conv %lld wait %lld rest %lld w=%s x=%s xnb1=%lld xop=%s<-%s convflt %ld xnode %d,%d,%d,%d\n", ith, K, N,
+                (long long) (t1 - t0), (long long) (t2 - t1), (long long) (ggml_time_us() - t2), w, x, (long long) xnb1, xop, xop0, flt1 - flt0,
+                xnode[0], xnode[1], xnode[2], xnode[3]);
         }
     } pt { tme && (tme == 2 || params->ith == 0 || params->ith == params->nth - 1), params->ith, tme ? ggml_time_us() : 0, 0, 0, K, N,
            src0->name, src1->name, (int64_t) src1->nb[1], ggml_op_desc(src1),
            src1->src[0] ? ggml_op_desc(src1->src[0]) : "-" };
     if (pt.on) pt.flt0 = phase_timer::minflt();
+#if defined(__linux__)
+    if (pt.on && params->ith == 0) {
+        // NUMA node of 4 pages of the input (start, 1/3, 2/3, end): move_pages with nodes = NULL only queries
+        void * pg[4];
+        const size_t nb = ggml_nbytes(src1);
+        for (int i = 0; i < 4; ++i) pg[i] = (void *) (((uintptr_t) src1->data + (i == 3 ? nb - 1 : nb * i / 3)) & ~(uintptr_t) 4095);
+        syscall(SYS_move_pages, 0, 4, pg, nullptr, pt.xnode, 0);
+    }
+#endif
 
     // A -> bf16 (padding rows zero). GGML_AMX_BF16_NT=1: non-temporal stores (A was just read by every thread in the
     // previous matmul, so normal stores must first invalidate those copies; A/B: bf16nt)
