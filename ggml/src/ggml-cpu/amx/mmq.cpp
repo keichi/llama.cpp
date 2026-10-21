@@ -3692,12 +3692,16 @@ static void amx_mm_bf16_multi(const ggml_compute_params * params, struct ggml_te
             if (nth % rg) continue;
             const int cg = nth / rg;
             const double rows = (double) ((MB + rg - 1) / rg), strips = (double) ((NT + cg - 1) / cg);
-            if (strips > 64) continue;
-            // cycles: A bytes at ~1 B/cycle (L3, all threads), dequant ~150 / tile, tdpbf16ps ~66
-            const double cost = rows * 32 * K * 2 * 1.0 + strips * KB * 2 * 150.0 + rows * strips * KB * 4 * 66.0;
+            if (strips > 64 || rows * strips * 4096 > (1 << 20)) continue;
+            // cycles per thread, measured on Xeon 6980P (128 threads): bytes written by other cores (A) or read
+            // from memory (Q8_0 B, 608 B per tile) arrive at ~5.6 GB/s per thread = 0.36 cycles / byte; dequant
+            // ~150 cycles / tile; tdpbf16ps ~66 cycles with operands in L2 (scripts/xread_bench.cpp, amx_tilebench.cpp)
+            const double cost = 0.36 * (rows * 32 * K * 2 + strips * KB * 2 * 608.0) + strips * KB * 2 * 150.0 + rows * strips * KB * 4 * 66.0;
             if (cost < best) { best = cost; RG = rg; }
         }
         const int CG = nth / RG, rgi = params->ith / CG, cgi = params->ith % CG;
+        static int grid_dbg = getenv("GGML_AMX_BF16_GRID_DBG") ? atoi(getenv("GGML_AMX_BF16_GRID_DBG")) : 0;
+        if (grid_dbg && params->ith == 0) fprintf(stderr, "bf16grid M=%d K=%d NT=%d strips: RG=%d CG=%d\n", M, K, NT, RG, CG);
         const int m0 = (int) ((int64_t) rgi * MB / RG), m1 = (int) ((int64_t) (rgi + 1) * MB / RG);
         const int s0 = (int) ((int64_t) cgi * NT / CG), s1 = (int) ((int64_t) (cgi + 1) * NT / CG);
         const int nr = m1 - m0, ns = s1 - s0;
