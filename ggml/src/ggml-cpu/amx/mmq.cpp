@@ -3223,13 +3223,16 @@ extern "C" void ggml_cpu_amx_moe_shared(const struct ggml_compute_params * param
     }
 }
 
+static bool amx_mmid_rows(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw, struct ggml_tensor * glu);
+
 // glu: optional swiglu(dsts[0], dsts[1]) node computed in the same pass (gate/up outputs then are not written)
 extern "C" void ggml_cpu_amx_siblings(const struct ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw, struct ggml_tensor * glu) {
     if (dsts[0]->op == GGML_OP_MUL_MAT) {
         amx_mm1_fast(params, dsts, nw, glu);
         return;
     }
-    if (!amx_mmid_fast(params, dsts, nw, glu)) {
+    static const int rows_env = getenv("GGML_AMX_MMID_ROWS") ? atoi(getenv("GGML_AMX_MMID_ROWS")) : 1;
+    if (!amx_mmid_fast(params, dsts, nw, glu) && !(ggml_cpu_ab_pick("mmid_rows", rows_env) && amx_mmid_rows(params, dsts, nw, glu))) {
         for (int w = 0; w < nw; ++w) {
             ggml_backend_amx_mul_mat_id(params, dsts[w]);
             ggml_barrier(params->threadpool);
@@ -3243,6 +3246,106 @@ extern "C" void ggml_cpu_amx_siblings(const struct ggml_compute_params * params,
             }
         }
     }
+}
+
+// MUL_MAT_ID for many rows (prefill, MTP verify), int8 path, for one op or a gate/up pair with its swiglu: one
+// counting pass and one quantization of the rows shared by the pair, work items (expert, 32-row block, 32-col block)
+// computing both weights, results (or silu(g)*u) written straight to dst rows - no c buffer, no scatter pass.
+// GGML_AMX_MMID_ROWS=0 falls back to the previous path (A/B: mmid_rows)
+static bool amx_mmid_rows(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw, struct ggml_tensor * glu) {
+    if (nw == 2 && !glu) return false;
+    const struct ggml_tensor * src0 = dsts[0]->src[0];
+    const struct ggml_tensor * src1 = dsts[0]->src[1];
+    const struct ggml_tensor * ids  = dsts[0]->src[2];
+    const enum ggml_type TYPE = src0->type;
+    const int K = src0->ne[0], N = src0->ne[1], E = src0->ne[2];
+    const int n_used = ids->ne[0], n_tok = ids->ne[1], R = n_used * n_tok;
+    if (N % 32 != 0) return false;
+    return GGML_DISPATCH_QTYPES(TYPE, [&] {
+        const int KB = K / blck_size;
+        const int TILE_SIZE = get_tile_size<type>();
+        const int row_size_A = KB * sizeof(vec_dot_type);
+        const size_t packed_size = (size_t) N * get_row_size<type, blck_size>(K);
+        const amx_mmid_layout L = amx_mmid_get_layout(dsts[0], row_size_A);
+        char    * wdata  = (char *) params->wdata;
+        char    * qa     = wdata + L.qa;
+        int32_t * counts = (int32_t *) (wdata + L.counts);
+        int32_t * offs   = (int32_t *) (wdata + L.offs);
+        int32_t * rows   = (int32_t *) (wdata + L.rows);
+        int64_t * items  = (int64_t *) (wdata + L.items);
+        GGML_ASSERT(params->wsize >= L.total);
+        const int NB = N / 32;
+        auto vnni_rows = [&](int m) { return m == 1 || (m <= 4 && TYPE == GGML_TYPE_Q8_0); };
+
+        if (params->ith == 0) {
+            memset(counts, 0, E * sizeof(int32_t));
+            for (int t = 0; t < n_tok; ++t) {
+                const int32_t * id = (const int32_t *) ((const char *) ids->data + t * ids->nb[1]);
+                for (int s = 0; s < n_used; ++s) {
+                    GGML_ASSERT(id[s] >= 0 && id[s] < E);
+                    counts[id[s]]++;
+                }
+            }
+            offs[0] = 0;
+            items[0] = 0;
+            for (int e = 0; e < E; ++e) {
+                offs[e + 1]  = offs[e] + counts[e];
+                items[e + 1] = items[e] + (int64_t) div_up(counts[e], 32) * NB;
+            }
+            std::vector<int32_t> cur(offs, offs + E);
+            for (int t = 0; t < n_tok; ++t) {
+                const int32_t * id = (const int32_t *) ((const char *) ids->data + t * ids->nb[1]);
+                for (int s = 0; s < n_used; ++s) {
+                    rows[cur[id[s]]++] = t * n_used + s;
+                }
+            }
+        }
+        ggml_barrier(params->threadpool);
+
+        parallel_for_ggml(params, R, [&](int begin, int end) {
+            for (int r = begin; r < end; ++r) {
+                const int t = rows[r] / n_used, s = rows[r] % n_used;
+                from_float<vec_dot_type>((const float *) ((const char *) src1->data + (s % src1->ne[1]) * src1->nb[1] + t * src1->nb[2]),
+                                         qa + (size_t) r * row_size_A, K);
+            }
+        });
+        ggml_barrier(params->threadpool);
+
+        parallel_for_ggml(params, (int) items[E], [&](int begin, int end) {
+            if (begin >= end) return;
+            alignas(64) float cg[32 * 32], cu[32 * 32];
+            int e = (int) (std::upper_bound(items, items + E + 1, (int64_t) begin) - items) - 1;
+            for (int i = begin; i < end; ++i) {
+                while (items[e + 1] <= i) ++e;
+                const int mb = (int) (i - items[e]) / NB, nb = (int) (i - items[e]) % NB;
+                const int r0 = offs[e] + mb * 32, mr = std::min(32, offs[e + 1] - r0);
+                const char * A = qa + (size_t) r0 * row_size_A;
+                auto run = [&](int w, float * C) {
+                    const char * B = (const char *) dsts[w]->src[0]->data + e * packed_size + PACKED_INDEX(nb * 2, 0, KB, TILE_SIZE);
+                    if (mr == 1) {
+                        tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 32, blck_size>::apply(KB, A, B, C, 32);
+                    } else if (vnni_rows(mr)) {
+                        if constexpr (std::is_same<type, block_q8_0>::value) {
+                            tinygemm_kernel_vnni_q8_0_m<2>(mr, KB, 0, KB, A, B, C, 32);
+                        }
+                    } else {
+                        ggml_tile_config_init();
+                        tinygemm_kernel_amx<vec_dot_type, type, float, blck_size>(mr, 32, KB, A, B, C, 32);
+                    }
+                };
+                run(0, cg);
+                if (glu) run(1, cu);
+                struct ggml_tensor * out = glu ? glu : dsts[0];
+                for (int m = 0; m < mr; ++m) {
+                    const int t = rows[r0 + m] / n_used, s = rows[r0 + m] % n_used;
+                    float * y = (float *) ((char *) out->data + s * out->nb[1] + t * out->nb[2]) + nb * 32;
+                    if (glu) ggml_vec_swiglu_f32(32, y, cg + m * 32, cu + m * 32);
+                    else memcpy(y, cg + m * 32, 32 * sizeof(float));
+                }
+            }
+        });
+        return true;
+    });
 }
 
 // MUL_MAT_ID prefill on AMX-BF16 (see amx_mm_bf16): rows grouped by expert and converted to bf16, one work item per
@@ -3407,6 +3510,10 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
         static const bool fast_on = !getenv("GGML_AMX_MMID_FAST") || atoi(getenv("GGML_AMX_MMID_FAST")) != 0;
         struct ggml_tensor * dsts[1] = { dst };
         if (ggml_cpu_ab_pick("mmid_fast", fast_on) && amx_mmid_fast(params, dsts, 1)) {
+            return;
+        }
+        static const int rows_env = getenv("GGML_AMX_MMID_ROWS") ? atoi(getenv("GGML_AMX_MMID_ROWS")) : 1;
+        if (ggml_cpu_ab_pick("mmid_rows", rows_env) && amx_mmid_rows(params, dsts, 1, nullptr)) {
             return;
         }
 
