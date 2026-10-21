@@ -1342,7 +1342,10 @@ void ggml_compute_forward_mul_mat(
         static int skinny_env = -1;
         if (skinny_env < 0) { const char * e = getenv("GGML_CPU_SKINNY"); skinny_env = e ? atoi(e) : 1; }
         const ggml_to_float_t to_float = ggml_get_type_traits(src0->type)->to_float;
-        if (ne01 <= 16 && ne11 >= 16 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && src1->type == GGML_TYPE_F32 &&
+        // up to GGML_CPU_SKINNY_MAX columns (default 64: qwen4exp ssm_alpha / ssm_beta [2560 -> 48] are not AMX shapes)
+        static int skinny_max = -1;
+        if (skinny_max < 0) { const char * e = getenv("GGML_CPU_SKINNY_MAX"); skinny_max = e ? atoi(e) : 64; }
+        if (ne01 <= skinny_max && ne11 >= 16 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && src1->type == GGML_TYPE_F32 &&
             (to_float || src0->type == GGML_TYPE_F32) && params->wsize >= (size_t) ne01 * ne00 * sizeof(float) &&
             ggml_cpu_ab_pick("skinny", skinny_env)) {
             float * w = (float *) params->wdata;
