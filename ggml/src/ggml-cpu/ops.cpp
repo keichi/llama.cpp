@@ -1780,23 +1780,37 @@ static void ggml_compute_forward_repeat_f16(
 
     const ggml_tensor * src0 = dst->src[0];
 
-    if (params->ith != 0) {
-        return;
-    }
-
     GGML_ASSERT(ggml_can_repeat(src0, dst));
 
     GGML_TENSOR_UNARY_OP_LOCALS
+
+    // TODO: support for transposed / permuted tensors
+    GGML_ASSERT(nb0  == sizeof(ggml_fp16_t));
+    GGML_ASSERT(nb00 == sizeof(ggml_fp16_t));
+
+    // dst rows in contiguous blocks over all threads (was thread 0 only, element by element: qwen4exp QSA masks
+    // [4099, 2048] f16, 0.65 ms per call)
+    {
+        const int64_t nrows = ne1 * ne2 * ne3;
+        const int64_t dr = (nrows + params->nth - 1) / params->nth;
+        const int64_t r0 = MIN(nrows, dr * params->ith), r1 = MIN(r0 + dr, nrows);
+        const int nrep = (int)(ne0/ne00);
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t i1 = r % ne1, i2 = (r / ne1) % ne2, i3 = r / (ne1 * ne2);
+            const ggml_fp16_t * x = (const ggml_fp16_t *) ((const char *) src0->data + (i1 % ne01)*nb01 + (i2 % ne02)*nb02 + (i3 % ne03)*nb03);
+            ggml_fp16_t * y = (ggml_fp16_t *) ((char *) dst->data + i1*nb1 + i2*nb2 + i3*nb3);
+            for (int i0 = 0; i0 < nrep; i0++) {
+                memcpy(y + i0*ne00, x, ne00*sizeof(ggml_fp16_t));
+            }
+        }
+        return;
+    }
 
     // guaranteed to be an integer due to the check in ggml_can_repeat
     const int nr0 = (int)(ne0/ne00);
     const int nr1 = (int)(ne1/ne01);
     const int nr2 = (int)(ne2/ne02);
     const int nr3 = (int)(ne3/ne03);
-
-    // TODO: support for transposed / permuted tensors
-    GGML_ASSERT(nb0  == sizeof(ggml_fp16_t));
-    GGML_ASSERT(nb00 == sizeof(ggml_fp16_t));
 
     // TODO: maybe this is not optimal?
     for                         (int i3 = 0; i3 < nr3;  i3++) {
@@ -6235,6 +6249,18 @@ static void ggml_compute_forward_clamp_f32(
 
     GGML_ASSERT( nb0 == sizeof(float));
     GGML_ASSERT(nb00 == sizeof(float));
+
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+        // flat, in contiguous blocks (rows can be single elements: qwen4exp QSA [1, 512, n_tokens])
+        const int64_t ne = ggml_nelements(dst), dr = (ne + nth - 1) / nth;
+        const int64_t e0 = MIN(ne, dr * ith), e1 = MIN(ne, e0 + dr);
+        const float * x = (const float *) src0->data;
+        float * y = (float *) dst->data;
+        for (int64_t i = e0; i < e1; i++) {
+            y[i] = MAX(MIN(x[i], max), min);
+        }
+        return;
+    }
 
     for (int j = ith; j < n; j += nth) {
         const int64_t i1 = j % ne01;
