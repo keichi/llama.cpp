@@ -4136,8 +4136,84 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
     const __m512i col_idx = _mm512_set_epi32(15 * 16, 14 * 16, 13 * 16, 12 * 16, 11 * 16, 10 * 16, 9 * 16, 8 * 16,
                                              7 * 16, 6 * 16, 5 * 16, 4 * 16, 3 * 16, 2 * 16, 16, 0);
     static const int dbg = getenv("GGML_CPU_F32_AMX_DBG") ? atoi(getenv("GGML_CPU_F32_AMX_DBG")) : 0;
+    static const int priv = getenv("GGML_CPU_F32_AMX") ? atoi(getenv("GGML_CPU_F32_AMX")) == 2 : 0;
     const int64_t t0 = dbg ? ggml_time_us() : 0;
     int64_t t1 = 0, t2 = 0;
+    if (priv) {
+        // diagnostic: every thread converts the A rows and B strip of its own items into thread-local buffers
+        // (no data written by other cores is read in the compute loop)
+        thread_local std::vector<ggml_bf16_t> pa, pb;
+        if (pa.size() < (size_t) 2 * 32 * K) pa.resize((size_t) 2 * 32 * K);
+        if (pb.size() < strip) pb.resize(strip);
+        amx_tile_config_bf16();
+        alignas(64) float ctmp[32 * 32];
+        const int ldc = dst->nb[1] / sizeof(float);
+        int ib, ie;
+        balance211((int) (NBc * MB), params->nth, params->ith, ib, ie);
+        int64_t cur_cb = -1;
+        for (int it = ib; it < ie; ++it) {
+            const int64_t cb = it / MB, mb = it % MB, r = mb * 32;
+            if (cb != cur_cb) {
+                for (int64_t t = 0; t < 2; ++t) for (int64_t kb = 0; kb < KB; ++kb) {
+                    int32_t * th = (int32_t *) (pb.data() + (t * KB + kb) * 512), * tl = (int32_t *) (pb.data() + ((2 + t) * KB + kb) * 512);
+                    for (int j = 0; j < 16; ++j) {
+                        const float * wr = (const float *) ((const char *) W->data + (cb * 32 + t * 16 + j) * W->nb[1]) + kb * 32;
+                        const __m512 lo = _mm512_loadu_ps(wr), hi = _mm512_loadu_ps(wr + 16);
+                        const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
+                        const __m512i wl = (__m512i) _mm512_cvtne2ps_pbh(_mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w)));
+                        _mm512_i32scatter_epi32(th + j, col_idx, w, 4);
+                        _mm512_i32scatter_epi32(tl + j, col_idx, wl, 4);
+                    }
+                }
+                cur_cb = cb;
+            }
+            ggml_bf16_t * ah = pa.data(), * al = pa.data() + 32 * K;
+            for (int64_t i = 0; i < 32; ++i) {
+                if (r + i >= M) { memset(ah + i * K, 0, K * 2); memset(al + i * K, 0, K * 2); continue; }
+                const float * x = (const float *) ((const char *) X->data + (r + i) * X->nb[1]);
+                for (int64_t k = 0; k < K; k += 32) {
+                    const __m512 lo = _mm512_loadu_ps(x + k), hi = _mm512_loadu_ps(x + k + 16);
+                    const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
+                    _mm512_storeu_si512((__m512i *) (ah + i * K + k), w);
+                    _mm512_storeu_si512((__m512i *) (al + i * K + k), (__m512i) _mm512_cvtne2ps_pbh(
+                        _mm512_sub_ps(hi, amx_bf16_hi_f32(w)), _mm512_sub_ps(lo, amx_bf16_lo_f32(w))));
+                }
+            }
+            if (dbg && it == ib) t1 = ggml_time_us();
+            const ggml_bf16_t * Bh = pb.data(), * Bl = Bh + 2 * KB * 512;
+            _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
+            for (int64_t kb = 0; kb < KB; ++kb) {
+                _tile_loadd(2, ah + kb * 32, K * 2);
+                _tile_loadd(3, ah + 16 * K + kb * 32, K * 2);
+                _tile_loadd(0, Bh + kb * 512, 64);
+                _tile_loadd(1, Bh + (KB + kb) * 512, 64);
+                _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
+                _tile_loadd(0, Bl + kb * 512, 64);
+                _tile_loadd(1, Bl + (KB + kb) * 512, 64);
+                _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
+                _tile_loadd(2, al + kb * 32, K * 2);
+                _tile_loadd(3, al + 16 * K + kb * 32, K * 2);
+                _tile_loadd(0, Bh + kb * 512, 64);
+                _tile_loadd(1, Bh + (KB + kb) * 512, 64);
+                _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
+            }
+            if (dbg && it == ib) t2 = ggml_time_us();
+            float * C = (float *) dst->data + (size_t) r * ldc + cb * 32;
+            if (r + 32 <= M) {
+                _tile_stored(4, C, ldc * 4); _tile_stored(5, C + 16 * ldc, ldc * 4);
+                _tile_stored(6, C + 16, ldc * 4); _tile_stored(7, C + 16 * ldc + 16, ldc * 4);
+            } else {
+                _tile_stored(4, ctmp, 128); _tile_stored(5, ctmp + 16 * 32, 128);
+                _tile_stored(6, ctmp + 16, 128); _tile_stored(7, ctmp + 16 * 32 + 16, 128);
+                for (int64_t rr = 0; rr < M - r; ++rr) memcpy(C + rr * ldc, ctmp + rr * 32, 32 * sizeof(float));
+            }
+        }
+        if (dbg && (params->ith == 0 || params->ith == params->nth - 1)) {
+            fprintf(stderr, "f32amx priv ith %d: first item convert %lld us, compute %lld us; total %lld us (items %d)\n", params->ith,
+                (long long) (t1 - t0), (long long) (t2 - t1), (long long) (ggml_time_us() - t0), ie - ib);
+        }
+        return 1;
+    }
     {
         // A rows, then B tiles (one thread per 16-col x 32-k tile, so no two threads write the same cache line),
         // split into bf16 hi / lo
