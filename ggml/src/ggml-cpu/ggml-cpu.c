@@ -4012,32 +4012,6 @@ static void ggml_cpu_dump_graph(const struct ggml_cgraph * g) {
     fclose(fp);
 }
 
-// SSM_CONV whose input is CONCAT(state, transpose(x)) used by nothing else (qwen4exp delta-net conv): the concat
-// is skipped (COMPUTE flag cleared) and ssm_conv reads state and x directly (see ggml_compute_forward_ssm_conv).
-// GGML_CPU_CONV_DIRECT=0 disables (A/B: convdirect); flags are set again when off
-bool ggml_cpu_conv_direct_ok(const struct ggml_tensor * conv) {
-    const struct ggml_tensor * c = conv->src[0];
-    if (c->op != GGML_OP_CONCAT || ggml_get_op_params_i32(c, 0) != 0 || c->type != GGML_TYPE_F32) return false;
-    const struct ggml_tensor * st = c->src[0], * xt = c->src[1];
-    return st->type == GGML_TYPE_F32 && xt->type == GGML_TYPE_F32 && st->nb[0] == sizeof(float) &&
-        xt->op == GGML_OP_TRANSPOSE && xt->nb[1] == sizeof(float) && c->ne[2] == 1 && c->ne[3] == 1 &&
-        conv->src[1]->ne[0] == st->ne[0] + 1 && conv->src[1]->ne[0] <= 8 && conv->src[1]->nb[0] == sizeof(float) && conv->nb[0] == sizeof(float);
-}
-static void ggml_cpu_conv_direct_prepare(struct ggml_cgraph * g) {
-    static int env = -1;
-    if (env < 0) { const char * e = getenv("GGML_CPU_CONV_DIRECT"); env = e ? atoi(e) : 1; }
-    const int on = ggml_cpu_ab_pick("convdirect", env);
-    for (int i = 0; i < g->n_nodes; i++) {
-        struct ggml_tensor * n = g->nodes[i];
-        if (n->op != GGML_OP_SSM_CONV || !ggml_cpu_conv_direct_ok(n)) continue;
-        struct ggml_tensor * c = n->src[0];
-        int ci = -1;
-        for (int j = i - 1; j >= 0 && j >= i - 64; j--) if (g->nodes[j] == c) { ci = j; break; }
-        if (ci < 0 || ggml_node_get_use_count(g, ci) != 1 || (c->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
-        if (on) c->flags &= ~GGML_TENSOR_FLAG_COMPUTE; else c->flags |= GGML_TENSOR_FLAG_COMPUTE;
-    }
-}
-
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_cpu_dump_graph(cgraph);
     if (ggml_cpu_solo_bytes < 0) { const char * e = getenv("GGML_CPU_SOLO_BYTES"); ggml_cpu_solo_bytes = e ? atol(e) : 65536; }
@@ -4060,7 +4034,6 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     ggml_cpu_small_now = ggml_cpu_ab_pick("small", 1) ? ggml_cpu_small_n : 0;
     ggml_cpu_spinbar_now = ggml_cpu_ab_pick("spinbar", ggml_cpu_spinbar);
     if (ggml_cpu_elide_now) ggml_cpu_elide_prepare(cgraph);
-    ggml_cpu_conv_direct_prepare(cgraph);
     if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") ? MAX(1, atoi(getenv("GGML_CPU_OPPROF"))) : 0; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); } }
     ggml_cpu_init();
 
