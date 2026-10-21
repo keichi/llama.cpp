@@ -2722,6 +2722,94 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
         auto block_n = [&](int m) { return vnni_rows(m) && N % *bn_v == 0 ? *bn_v : 32; };
         constexpr int BLOCK_M = TILE_M * 2;
 
+        // few rows (decode, MTP verify): every thread builds the tiny layout itself, quantizes only the rows of
+        // its own items and writes dst directly -> no barriers inside the op. GGML_AMX_MMID_FAST=0 disables
+        static const bool fast_on = !getenv("GGML_AMX_MMID_FAST") || atoi(getenv("GGML_AMX_MMID_FAST")) != 0;
+        if (fast_on && R <= 64 && N % 16 == 0) {
+            int32_t ue[64], um[64], urow[64][4];
+            int nu = 0;
+            bool ok = true;
+            for (int t = 0; t < n_tok && ok; ++t) {
+                const int32_t * id = (const int32_t *) ((const char *) ids->data + t * ids->nb[1]);
+                for (int s = 0; s < n_used; ++s) {
+                    GGML_ASSERT(id[s] >= 0 && id[s] < E);
+                    int j = 0;
+                    while (j < nu && ue[j] != id[s]) j++;
+                    if (j == nu) { ue[nu] = id[s]; um[nu] = 0; nu++; }
+                    if (um[j] == 4) { ok = false; break; }
+                    urow[j][um[j]++] = t * n_used + s;
+                }
+            }
+            for (int j = 0; j < nu && ok; ++j) ok = vnni_rows(um[j]);
+            if (ok) {
+                static const int bn_env = getenv("GGML_AMX_MMID_BN") ? atoi(getenv("GGML_AMX_MMID_BN")) : 0;
+                int BN = 16;
+                if (bn_env > 0 && N % bn_env == 0) {
+                    BN = bn_env;
+                } else {
+                    int64_t best = INT64_MAX;
+                    for (int bn : { 16, 32, 64 }) {
+                        if (N % bn) continue;
+                        const int64_t cost = div_up((int64_t) nu * (N / bn), (int64_t) params->nth) * bn;
+                        if (cost < best) { best = cost; BN = bn; }
+                    }
+                }
+                const int per = N / BN;
+                int ib, ie;
+                balance211(nu * per, params->nth, params->ith, ib, ie);
+
+                thread_local std::vector<char> qa_l;
+                if (qa_l.size() < (size_t) 4 * row_size_A) qa_l.resize((size_t) 4 * row_size_A);
+                float c_l[4 * 64];
+                const float * cached[4] = { nullptr, nullptr, nullptr, nullptr };
+                int cached_m = 0;
+
+                for (int i = ib; i < ie; ++i) {
+                    const int j = i / per, nb = i % per, M = um[j];
+                    const float * src[4];
+                    bool same = M == cached_m;
+                    for (int m = 0; m < M; ++m) {
+                        const int t = urow[j][m] / n_used, s = urow[j][m] % n_used;
+                        src[m] = (const float *) ((const char *) src1->data + (s % src1->ne[1]) * src1->nb[1] + t * src1->nb[2]);
+                        same = same && src[m] == cached[m];
+                    }
+                    // gate/up share one input row across experts: quantized once per thread
+                    if (!same) {
+                        for (int m = 0; m < M; ++m) {
+                            from_float<vec_dot_type>(src[m], qa_l.data() + (size_t) m * row_size_A, K);
+                            cached[m] = src[m];
+                        }
+                        cached_m = M;
+                    }
+                    const char * B = (const char *) src0->data + ue[j] * packed_size + PACKED_INDEX(nb * (BN / TILE_N), 0, KB, TILE_SIZE);
+                    auto dst_row = [&](int m) {
+                        const int t = urow[j][m] / n_used, s = urow[j][m] % n_used;
+                        return (float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]) + nb * BN;
+                    };
+                    if (M == 1) {
+                        float * C = dst_row(0);
+                        switch (BN) {
+                            case 64: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 64, blck_size>::apply(KB, qa_l.data(), B, C, N); break;
+                            case 32: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 32, blck_size>::apply(KB, qa_l.data(), B, C, N); break;
+                            default: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 16, blck_size>::apply(KB, qa_l.data(), B, C, N); break;
+                        }
+                    } else {
+                        if constexpr (std::is_same<type, block_q8_0>::value) {
+                            switch (BN) {
+                                case 64: tinygemm_kernel_vnni_q8_0_m<4>(M, KB, 0, KB, qa_l.data(), B, c_l, BN); break;
+                                case 32: tinygemm_kernel_vnni_q8_0_m<2>(M, KB, 0, KB, qa_l.data(), B, c_l, BN); break;
+                                default: tinygemm_kernel_vnni_q8_0_m<1>(M, KB, 0, KB, qa_l.data(), B, c_l, BN); break;
+                            }
+                        }
+                        for (int m = 0; m < M; ++m) {
+                            memcpy(dst_row(m), c_l + m * BN, BN * sizeof(float));
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
         if (params->ith == 0) {
             memset(counts, 0, E * sizeof(int32_t));
             for (int t = 0; t < n_tok; ++t) {
