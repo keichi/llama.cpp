@@ -3359,10 +3359,12 @@ static void amx_mmid_bf16(const ggml_compute_params * params, struct ggml_tensor
 
 void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml_tensor * dst) {
     {
-        static const int bf16_env   = getenv("GGML_AMX_BF16") ? atoi(getenv("GGML_AMX_BF16")) : 0;
+        // experts get ~10 rows each at ubatch 512, too few to amortize the dequantization: off by default
+        // (measured +11% on pp512), GGML_AMX_BF16_MOE=1 enables
+        static const int bf16_env   = getenv("GGML_AMX_BF16_MOE") ? atoi(getenv("GGML_AMX_BF16_MOE")) : 0;
         static const int bf16_min_t = getenv("GGML_AMX_BF16_MIN_M") ? atoi(getenv("GGML_AMX_BF16_MIN_M")) : 32;
         if (dst->src[0]->type == GGML_TYPE_Q8_0 && dst->src[2]->ne[1] >= bf16_min_t && dst->src[1]->type == GGML_TYPE_F32 &&
-            dst->src[0]->ne[1] % 32 == 0 && ggml_cpu_ab_pick("bf16", bf16_env)) {
+            dst->src[0]->ne[1] % 32 == 0 && ggml_cpu_ab_pick("bf16_moe", bf16_env)) {
             amx_mmid_bf16(params, dst);
             return;
         }

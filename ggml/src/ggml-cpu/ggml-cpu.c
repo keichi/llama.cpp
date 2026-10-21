@@ -3929,6 +3929,20 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     int n_threads                               = cplan->n_threads;
     struct ggml_threadpool * threadpool = cplan->threadpool;
 
+    // thread groups are for decode-sized graphs: with many rows (prefill) every node has enough work for all
+    // threads. GGML_CPU_GROUP_MAX_M = max rows of the first matmul (default 16)
+    if (ggml_cpu_grp_now > 0) {
+        static int max_m = -1;
+        if (max_m < 0) { const char * e = getenv("GGML_CPU_GROUP_MAX_M"); max_m = e ? atoi(e) : 16; }
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const struct ggml_tensor * n = cgraph->nodes[i];
+            if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
+                if (n->src[1]->ne[1] * n->src[1]->ne[2] > max_m && n->op == GGML_OP_MUL_MAT) ggml_cpu_grp_now = 0;
+                if (n->op == GGML_OP_MUL_MAT_ID && n->src[2]->ne[1] > max_m) ggml_cpu_grp_now = 0;
+                break;
+            }
+        }
+    }
     // group A spans the whole pool when only the small-matmul subgroup is in use
     if (ggml_cpu_grp_now <= 0 || ggml_cpu_grp_now >= n_threads) {
         ggml_cpu_grp_now = ggml_cpu_small_now > 0 && ggml_cpu_small_now < n_threads ? n_threads : 0;
