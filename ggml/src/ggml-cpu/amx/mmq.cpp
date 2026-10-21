@@ -2679,6 +2679,17 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     const int Mp = GGML_PAD(M, 32);
     ggml_bf16_t * A = (ggml_bf16_t *) params->wdata;
     GGML_ASSERT(params->wsize >= (size_t) Mp * K * sizeof(ggml_bf16_t));
+    // A in one of two regions, alternating per call: writing A where the previous matmul's A was (read by every
+    // thread, so cached in every core) has to invalidate all those copies first (hc_ffn_down after ssm_out:
+    // conversion 2.6 ms vs 0.3 ms). GGML_AMX_BF16_PINGPONG=0 disables (A/B: bf16pp)
+    static std::atomic<int> a_region{0};
+    static const int pp_env = getenv("GGML_AMX_BF16_PINGPONG") ? atoi(getenv("GGML_AMX_BF16_PINGPONG")) : 1;
+    const size_t a_off = GGML_PAD((size_t) Mp * K * sizeof(ggml_bf16_t), 4096);
+    const int region = a_region.load(std::memory_order_relaxed);
+    const bool pingpong = ggml_cpu_ab_pick("bf16pp", pp_env) && params->wsize >= 2 * a_off &&
+        !(getenv("GGML_AMX_BF16_2D") && atoi(getenv("GGML_AMX_BF16_2D"))) &&
+        !(getenv("GGML_AMX_BF16_SPLITK") && atoi(getenv("GGML_AMX_BF16_SPLITK")));  // both keep data right after region 0
+    if (pingpong && region) A = (ggml_bf16_t *) ((char *) params->wdata + a_off);
     // GGML_AMX_BF16_DBG: bit 0 scalar dequant, bit 1 scalar product instead of tiles
     static const int dbg = getenv("GGML_AMX_BF16_DBG") ? atoi(getenv("GGML_AMX_BF16_DBG")) : 0;
     // GGML_AMX_BF16_TIME=1: thread 0 / last thread print A conversion, barrier wait and the rest (us) per call
@@ -2755,6 +2766,8 @@ static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor *
     }
     if (pt.on) { pt.t1 = ggml_time_us(); pt.flt1 = phase_timer::minflt(); }
     ggml_barrier(params->threadpool);
+    // every thread has read a_region by now
+    if (pingpong && params->ith == 0) a_region.store(region ^ 1, std::memory_order_relaxed);
     if (pt.on) pt.t2 = ggml_time_us();
 
     {
