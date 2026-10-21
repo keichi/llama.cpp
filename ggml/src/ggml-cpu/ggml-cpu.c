@@ -3160,20 +3160,45 @@ static bool ggml_cpu_is_swiglu_of(const struct ggml_cgraph * g, int k, int a, in
         t->src[0] == g->nodes[a] && t->src[1] == g->nodes[b] && t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, g->nodes[a]) &&
         (t->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_node_has_n_uses(g, a, 1) && ggml_node_has_n_uses(g, b, 1);
 }
+// computing nodes [i, i + n) in one pass is only safe if no later node's output overlaps the input of an earlier one:
+// the graph allocator may give a node the memory of a tensor whose last reader came just before it
+static bool ggml_cpu_run_alias_free(const struct ggml_cgraph * g, int i, int n) {
+    for (int b = i + 1; b < i + n; b++) {
+        const struct ggml_tensor * out = g->nodes[b];
+        const char * o0 = out->data, * o1 = o0 + ggml_nbytes(out);
+        for (int a = i; a < b; a++) {
+            for (int k = 0; k < GGML_MAX_SRC && g->nodes[a]->src[k]; k++) {
+                const struct ggml_tensor * in = g->nodes[a]->src[k];
+                const char * i0 = in->data, * i1 = i0 + ggml_nbytes(in);
+                if (o0 < i1 && i0 < o1) return false;
+            }
+        }
+    }
+    return true;
+}
+
 static int ggml_cpu_fuse_plan(const struct ggml_cgraph * g, int i, int * nsib, struct ggml_tensor ** glu, int * moe_kind) {
-    const int span = ggml_cpu_sibling_span(g, i, nsib, glu);
+    int span = ggml_cpu_sibling_span(g, i, nsib, glu);
+    if (span > 1 && !ggml_cpu_run_alias_free(g, i, span)) {
+        *nsib = 1;
+        *glu = NULL;
+        span = 1;
+    }
     *moe_kind = -1;
 #if defined(__AMX_INT8__) && defined(__AVX512VNNI__)
     if (g->nodes[i]->op != GGML_OP_MUL_MAT_ID) return span;
     if (ggml_cpu_moe_shared_env < 0) { const char * e = getenv("GGML_CPU_MOE_SHARED"); ggml_cpu_moe_shared_env = e ? atoi(e) : 1; }
     if (!ggml_cpu_ab_pick("moe_shared", ggml_cpu_moe_shared_env)) return span;
     if (span == 3 && i + 5 < g->n_nodes && g->nodes[i + 3]->op == GGML_OP_MUL_MAT && g->nodes[i + 4]->op == GGML_OP_MUL_MAT &&
-        ggml_cpu_is_swiglu_of(g, i + 5, i + 3, i + 4) && ggml_cpu_amx_moe_shared_ok(g->nodes + i, 0)) {
+        ggml_cpu_is_swiglu_of(g, i + 5, i + 3, i + 4) && ggml_cpu_amx_moe_shared_ok(g->nodes + i, 0) &&
+        ggml_cpu_run_alias_free(g, i, 6)) {
         *moe_kind = 0;
         return 6;
     }
+    // kind 1 (exp down + sh down) only when the alias check passes: the shared down's output may get the memory
+    // of the experts' down input (freed right before it), and one pass would then corrupt that input
     if (span == 1 && i + 1 < g->n_nodes && g->nodes[i + 1]->op == GGML_OP_MUL_MAT && (g->nodes[i + 1]->flags & GGML_TENSOR_FLAG_COMPUTE) &&
-        ggml_cpu_amx_moe_shared_ok(g->nodes + i, 1)) {
+        ggml_cpu_amx_moe_shared_ok(g->nodes + i, 1) && ggml_cpu_run_alias_free(g, i, 2)) {
         *moe_kind = 1;
         return 2;
     }
@@ -3446,9 +3471,9 @@ static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct 
             pa.nth = A;
             const bool small_mm = ggml_cpu_small_now > 0 && ggml_cpu_small_now < A && node->op == GGML_OP_MUL_MAT && !ggml_cpu_node_is_solo(node);
             if (small_mm) {
-                int nsib;
+                int nsib, moe_kind;
                 struct ggml_tensor * glu;
-                const int span = ggml_cpu_sibling_span(cgraph, node_n, &nsib, &glu);
+                const int span = ggml_cpu_fuse_plan(cgraph, node_n, &nsib, &glu, &moe_kind);
                 if (ith < ggml_cpu_small_now) {
                     struct ggml_compute_params ps = params;
                     ps.nth = ggml_cpu_small_now;
