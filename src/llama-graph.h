@@ -1072,6 +1072,11 @@ struct llm_graph_context {
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
 
+    // optional hook into build_moe_ffn: stage 0 right after the expert activation, stage 1 right after the expert
+    // down projection. A model can build its shared expert there so that the CPU backend finds the shared expert's
+    // matmuls next to the routed experts' ones and computes them together (shared-expert fusion)
+    std::function<void(int stage)> moe_hook;
+
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;
 

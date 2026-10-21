@@ -4,6 +4,7 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cinttypes>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -1154,6 +1155,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
+    const auto & layer = model.layers[il];
+    // shared expert built inside build_moe_ffn, next to the routed experts' gate/up/activation and down, so the CPU
+    // backend computes it with them (like shared-expert fusion in GPU MoE kernels). LLAMA_SHEXP_INLINE=0 disables
+    static const bool shexp_inline = !getenv("LLAMA_SHEXP_INLINE") || atoi(getenv("LLAMA_SHEXP_INLINE")) != 0;
+    const bool inline_shexp = shexp_inline && layer.ffn_up_shexp && layer.ffn_gate_shexp && layer.ffn_down_shexp &&
+        !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && !layer.ffn_down_shexp_s;
+    ggml_tensor * sh_act  = nullptr;
+    ggml_tensor * sh_down = nullptr;
+    if (inline_shexp) {
+        moe_hook = [&](int stage) {
+            if (stage == 0) {
+                ggml_tensor * g = build_lora_mm(layer.ffn_gate_shexp, cur);
+                ggml_tensor * u = build_lora_mm(layer.ffn_up_shexp, cur);
+                ggml_build_forward_expand(gf, g);
+                ggml_build_forward_expand(gf, u);
+                sh_act = ggml_swiglu_split(ctx0, g, u);
+                ggml_build_forward_expand(gf, sh_act);
+            } else {
+                sh_down = build_lora_mm(layer.ffn_down_shexp, sh_act);
+                ggml_build_forward_expand(gf, sh_down);
+            }
+        };
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1170,10 +1195,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             model.layers[il].ffn_gate_exps_s,
             model.layers[il].ffn_down_exps_s);
     cb(moe_out, "ffn_moe_out", il);
+    moe_hook = nullptr;
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
+        ggml_tensor * ffn_shexp = sh_down ? sh_down :
             build_ffn(cur,
                 model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
                 model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,

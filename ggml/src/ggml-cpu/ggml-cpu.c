@@ -3150,6 +3150,37 @@ static int ggml_cpu_sibling_span(const struct ggml_cgraph * g, int i, int * nsib
     return 3;
 }
 
+// routed experts + shared expert as one op (the model places the shared expert next to the experts, see
+// moe_hook): kind 0 = exp gate, exp up, exp swiglu, sh gate, sh up, sh swiglu; kind 1 = exp down, sh down.
+// GGML_CPU_MOE_SHARED=0 disables (A/B: moe_shared)
+static int ggml_cpu_moe_shared_env = -1;
+static bool ggml_cpu_is_swiglu_of(const struct ggml_cgraph * g, int k, int a, int b) {
+    const struct ggml_tensor * t = g->nodes[k];
+    return t->op == GGML_OP_GLU && ggml_get_glu_op(t) == GGML_GLU_OP_SWIGLU && ggml_get_op_params_i32(t, 1) == 0 &&
+        t->src[0] == g->nodes[a] && t->src[1] == g->nodes[b] && t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, g->nodes[a]) &&
+        (t->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_node_has_n_uses(g, a, 1) && ggml_node_has_n_uses(g, b, 1);
+}
+static int ggml_cpu_fuse_plan(const struct ggml_cgraph * g, int i, int * nsib, struct ggml_tensor ** glu, int * moe_kind) {
+    const int span = ggml_cpu_sibling_span(g, i, nsib, glu);
+    *moe_kind = -1;
+#if defined(__AMX_INT8__) && defined(__AVX512VNNI__)
+    if (g->nodes[i]->op != GGML_OP_MUL_MAT_ID) return span;
+    if (ggml_cpu_moe_shared_env < 0) { const char * e = getenv("GGML_CPU_MOE_SHARED"); ggml_cpu_moe_shared_env = e ? atoi(e) : 1; }
+    if (!ggml_cpu_ab_pick("moe_shared", ggml_cpu_moe_shared_env)) return span;
+    if (span == 3 && i + 5 < g->n_nodes && g->nodes[i + 3]->op == GGML_OP_MUL_MAT && g->nodes[i + 4]->op == GGML_OP_MUL_MAT &&
+        ggml_cpu_is_swiglu_of(g, i + 5, i + 3, i + 4) && ggml_cpu_amx_moe_shared_ok(g->nodes + i, 0)) {
+        *moe_kind = 0;
+        return 6;
+    }
+    if (span == 1 && i + 1 < g->n_nodes && g->nodes[i + 1]->op == GGML_OP_MUL_MAT && (g->nodes[i + 1]->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+        ggml_cpu_amx_moe_shared_ok(g->nodes + i, 1)) {
+        *moe_kind = 1;
+        return 2;
+    }
+#endif
+    return span;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -3163,9 +3194,13 @@ static int ggml_cpu_try_fuse_ops(
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
 #if defined(__AMX_INT8__) && defined(__AVX512VNNI__)
-    int nsib;
+    int nsib, moe_kind;
     struct ggml_tensor * glu;
-    const int span = ggml_cpu_sibling_span(cgraph, node_n, &nsib, &glu);
+    const int span = ggml_cpu_fuse_plan(cgraph, node_n, &nsib, &glu, &moe_kind);
+    if (moe_kind >= 0) {
+        ggml_cpu_amx_moe_shared(params, cgraph->nodes + node_n, moe_kind);
+        return span - 1;
+    }
     if (nsib > 1) {
         ggml_cpu_amx_siblings(params, cgraph->nodes + node_n, nsib, glu);
         return span - 1;
@@ -3352,7 +3387,7 @@ static long ggml_cpu_big_bytes = -1;
 // in-process A/B: with GGML_CPU_AB=<feature> the feature is off / on for alternate graphs of >= 1000 nodes
 // (decode steps share one model load, so memory placement is the same for both), mean wall time per state at exit.
 // features: mmid_fast (AMX MUL_MAT_ID few-row path), group (GGML_CPU_GROUP_A), elide (GGML_CPU_ELIDE=1),
-// small (GGML_CPU_SMALL_N), nosplitk (AMX M=1 split-K off), siblings (GGML_CPU_SIBLINGS), mm_fast (GGML_AMX_MM_FAST), glu (GGML_CPU_FUSE_GLU), spinbar (GGML_CPU_SPINBAR)
+// small (GGML_CPU_SMALL_N), nosplitk (AMX M=1 split-K off), siblings (GGML_CPU_SIBLINGS), mm_fast (GGML_AMX_MM_FAST), glu (GGML_CPU_FUSE_GLU), spinbar (GGML_CPU_SPINBAR), moe_shared (GGML_CPU_MOE_SHARED)
 static const char * ggml_cpu_ab_feat = NULL;
 static int    ggml_cpu_ab_state = 0, ggml_cpu_ab_init = 0;
 static double ggml_cpu_ab_t[2];

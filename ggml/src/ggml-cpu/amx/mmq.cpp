@@ -2767,7 +2767,17 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
 // (e.g. ffn gate and up): every thread builds the tiny expert layout itself, quantizes only the rows of its
 // own work items into a private buffer and writes dst directly. Returns false (nothing done) when the rows
 // do not fit the VNNI kernels; the decision depends only on ids, so all threads agree.
-static bool amx_mmid_fast(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw, struct ggml_tensor * glu = nullptr) {
+// shared expert computed as one more expert of the same op: dense weights of the same shape as one routed
+// expert, one input row (src), output either a swiglu row (glu, with two weights) or a plain row (dst)
+struct amx_shared_expert {
+    const struct ggml_tensor * w[2];
+    const float * src;
+    float * dst;
+    float * glu;
+};
+
+static bool amx_mmid_fast(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw, struct ggml_tensor * glu = nullptr,
+                          const amx_shared_expert * shx = nullptr) {
     const struct ggml_tensor * src0 = dsts[0]->src[0];
     const struct ggml_tensor * src1 = dsts[0]->src[1];
     const struct ggml_tensor * ids  = dsts[0]->src[2];
@@ -2798,6 +2808,8 @@ static bool amx_mmid_fast(const ggml_compute_params * params, struct ggml_tensor
     for (int j = 0; j < nu; ++j) {
         if (!vnni_rows(um[j])) return false;
     }
+    // the shared expert is entry nu (one row)
+    const int nent = nu + (shx ? 1 : 0);
 
     return GGML_DISPATCH_QTYPES(TYPE, [&] {
         const int KB = K / blck_size;
@@ -2814,7 +2826,7 @@ static bool amx_mmid_fast(const ggml_compute_params * params, struct ggml_tensor
             int64_t best = INT64_MAX;
             for (int bn : { 16, 32, 64 }) {
                 if (N % bn) continue;
-                const int64_t cost = div_up((int64_t) nw * nu * (N / bn), (int64_t) params->nth) * bn;
+                const int64_t cost = div_up((int64_t) nw * nent * (N / bn), (int64_t) params->nth) * bn;
                 if (cost < best) { best = cost; BN = bn; }
             }
         }
@@ -2822,7 +2834,7 @@ static bool amx_mmid_fast(const ggml_compute_params * params, struct ggml_tensor
         int ib, ie;
         // with glu (gate, up, swiglu fused): one item computes both weights for its columns and writes silu(g)*u
         const int nwi = glu ? 1 : nw;
-        balance211(nwi * nu * per, params->nth, params->ith, ib, ie);
+        balance211(nwi * nent * per, params->nth, params->ith, ib, ie);
 
         thread_local std::vector<char> qa_l;
         if (qa_l.size() < (size_t) 4 * row_size_A) qa_l.resize((size_t) 4 * row_size_A);
@@ -2833,12 +2845,18 @@ static bool amx_mmid_fast(const ggml_compute_params * params, struct ggml_tensor
         // items ordered (expert, weight, column block): a thread's run covers few experts, so the
         // quantized rows are reused across gate/up of the same expert
         for (int i = ib; i < ie; ++i) {
-            const int j = i / (nwi * per), w = (i / per) % nwi, nb = i % per, M = um[j];
+            const int j = i / (nwi * per), w = (i / per) % nwi, nb = i % per;
+            const bool sh = j == nu;
+            const int M = sh ? 1 : um[j];
             const float * src[4];
             bool same = M == cached_m;
             for (int m = 0; m < M; ++m) {
-                const int t = urow[j][m] / n_used, s = urow[j][m] % n_used;
-                src[m] = (const float *) ((const char *) src1->data + (s % src1->ne[1]) * src1->nb[1] + t * src1->nb[2]);
+                if (sh) {
+                    src[m] = shx->src;
+                } else {
+                    const int t = urow[j][m] / n_used, s = urow[j][m] % n_used;
+                    src[m] = (const float *) ((const char *) src1->data + (s % src1->ne[1]) * src1->nb[1] + t * src1->nb[2]);
+                }
                 same = same && src[m] == cached[m];
             }
             if (!same) {
@@ -2848,13 +2866,18 @@ static bool amx_mmid_fast(const ggml_compute_params * params, struct ggml_tensor
                 }
                 cached_m = M;
             }
-            auto row_of = [&](struct ggml_tensor * t, int m) {
+            // which = 0/1: dsts[which] (gate/up or the single weight), 2: glu
+            auto row_of = [&](int which, int m) {
+                if (sh) {
+                    return (which == 2 ? shx->glu : shx->dst) + nb * BN;
+                }
+                struct ggml_tensor * t = which == 2 ? glu : dsts[which];
                 const int tk = urow[j][m] / n_used, s = urow[j][m] % n_used;
                 return (float *) ((char *) t->data + s * t->nb[1] + tk * t->nb[2]) + nb * BN;
             };
             // compute weight w's block for the M rows into C (ldc), M == 1 straight into dst when not fusing
             auto block = [&](int w, float * C, int ldc) {
-                const char * B = (const char *) dsts[w]->src[0]->data + ue[j] * packed_size + PACKED_INDEX(nb * (BN / TILE_N), 0, KB, TILE_SIZE);
+                const char * B = (sh ? (const char *) shx->w[w]->data : (const char *) dsts[w]->src[0]->data + ue[j] * packed_size) + PACKED_INDEX(nb * (BN / TILE_N), 0, KB, TILE_SIZE);
                 if (M == 1) {
                     switch (BN) {
                         case 64: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 64, blck_size>::apply(KB, qa_l.data(), B, C, ldc); break;
@@ -2873,14 +2896,14 @@ static bool amx_mmid_fast(const ggml_compute_params * params, struct ggml_tensor
                 block(0, c_g, BN);
                 block(1, c_l, BN);
                 for (int m = 0; m < M; ++m) {
-                    ggml_vec_swiglu_f32(BN, row_of(glu, m), c_g + m * BN, c_l + m * BN);
+                    ggml_vec_swiglu_f32(BN, row_of(2, m), c_g + m * BN, c_l + m * BN);
                 }
             } else if (M == 1) {
-                block(w, row_of(dsts[w], 0), N);
+                block(w, row_of(w, 0), N);
             } else {
                 block(w, c_l, BN);
                 for (int m = 0; m < M; ++m) {
-                    memcpy(row_of(dsts[w], m), c_l + m * BN, BN * sizeof(float));
+                    memcpy(row_of(w, m), c_l + m * BN, BN * sizeof(float));
                 }
             }
         }
@@ -2970,6 +2993,39 @@ extern "C" int ggml_cpu_amx_siblings_ok(struct ggml_tensor * const * dsts, int n
     }
     return qtype_has_amx_kernels(a->type);
 }
+// routed experts + shared expert in one op. kind 0: nodes = exp gate, exp up, exp swiglu, sh gate, sh up, sh swiglu;
+// kind 1: nodes = exp down, sh down. Checked by ggml_cpu_amx_moe_shared_ok.
+static bool amx_dense_like_expert(const struct ggml_tensor * mm, const struct ggml_tensor * mmid) {
+    const struct ggml_tensor * w = mm->src[0], * we = mmid->src[0];
+    return mm->op == GGML_OP_MUL_MAT && w->type == we->type && w->ne[0] == we->ne[0] && w->ne[1] == we->ne[1] &&
+        w->buffer && ggml_backend_buffer_get_type(w->buffer) == ggml_backend_amx_buffer_type() &&
+        mm->ne[1] == 1 && mm->ne[2] == 1 && mm->ne[3] == 1 && mm->type == GGML_TYPE_F32 &&
+        mm->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(mm->src[1]);
+}
+extern "C" int ggml_cpu_amx_moe_shared_ok(struct ggml_tensor * const * n, int kind) {
+    if (kind == 0) {
+        return n[0]->op == GGML_OP_MUL_MAT_ID && amx_dense_like_expert(n[3], n[0]) && amx_dense_like_expert(n[4], n[1]) &&
+            n[3]->src[1] == n[4]->src[1];
+    }
+    return n[0]->op == GGML_OP_MUL_MAT_ID && amx_dense_like_expert(n[1], n[0]) && ggml_cpu_amx_siblings_ok(n, 1);
+}
+extern "C" void ggml_cpu_amx_moe_shared(const struct ggml_compute_params * params, struct ggml_tensor * const * n, int kind) {
+    amx_shared_expert shx;
+    if (kind == 0) {
+        shx = { { n[3]->src[0], n[4]->src[0] }, (const float *) n[3]->src[1]->data, nullptr, (float *) n[5]->data };
+        if (amx_mmid_fast(params, n, 2, n[2], &shx)) return;
+        ggml_cpu_amx_siblings(params, n, 2, n[2]);
+        ggml_barrier(params->threadpool);
+        ggml_cpu_amx_siblings(params, n + 3, 2, n[5]);
+    } else {
+        shx = { { n[1]->src[0], nullptr }, (const float *) n[1]->src[1]->data, (float *) n[1]->data, nullptr };
+        if (amx_mmid_fast(params, n, 1, nullptr, &shx)) return;
+        ggml_backend_amx_mul_mat_id(params, n[0]);
+        ggml_barrier(params->threadpool);
+        ggml_backend_amx_mul_mat(params, n[1]);
+    }
+}
+
 // glu: optional swiglu(dsts[0], dsts[1]) node computed in the same pass (gate/up outputs then are not written)
 extern "C" void ggml_cpu_amx_siblings(const struct ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw, struct ggml_tensor * glu) {
     if (dsts[0]->op == GGML_OP_MUL_MAT) {
