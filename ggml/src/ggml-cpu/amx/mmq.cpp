@@ -2605,8 +2605,11 @@ __attribute__((target("cldemote"))) static inline void amx_demote(const void * p
 // All threads call amx_ring_get at entry (same offset), thread 0 calls amx_ring_commit after a barrier.
 static std::atomic<size_t> amx_ring_pos{0};
 static inline size_t amx_ring_get(const ggml_compute_params * params, size_t need) {
+    // GGML_AMX_RING_MB: ring size cap (0 = the whole work buffer, which other ops can make large)
+    static const size_t cap = (size_t) (getenv("GGML_AMX_RING_MB") ? atol(getenv("GGML_AMX_RING_MB")) : 0) << 20;
+    const size_t lim = cap ? std::min(params->wsize, std::max(cap, need)) : params->wsize;
     size_t off = amx_ring_pos.load(std::memory_order_relaxed);
-    if (off + need > params->wsize) off = 0;
+    if (off + need > lim) off = 0;
     return off;
 }
 static inline void amx_ring_commit(const ggml_compute_params * params, size_t off, size_t need) {
