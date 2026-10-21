@@ -3662,7 +3662,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #if defined(__SSE__)
     // GGML_CPU_FTZ=1: denormals flushed to zero (FTZ | DAZ) while this thread computes the graph (A/B: ftz)
     static int ftz_env = -1;
-    if (ftz_env < 0) { const char * e = getenv("GGML_CPU_FTZ"); ftz_env = e ? atoi(e) : 0; }
+    if (ftz_env < 0) { const char * e = getenv("GGML_CPU_FTZ"); ftz_env = e ? atoi(e) : 1; }  // on: pp512 -9.5%, pp2048 -3.1%, KLD unchanged
     const unsigned int csr_saved = _mm_getcsr();
     const int ftz_on = ggml_cpu_ab_pick("ftz", ftz_env);
     if (ftz_on) _mm_setcsr(csr_saved | 0x8040);
