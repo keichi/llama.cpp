@@ -575,8 +575,32 @@ static struct ggml_state g_state = {0};
 
 static _Thread_local int ggml_cpu_solo = 0;
 
+// thread groups (GGML_CPU_GROUP_A=n): the first n threads compute every node, the rest join only big matmuls.
+// ggml_cpu_grp selects the barrier: 0 = whole pool (default path), 1 = group A only, 2 = all threads (group mode)
+static _Thread_local int ggml_cpu_grp = 0;
+static int ggml_cpu_grp_a = -1;
+struct ggml_cpu_gbar { _Alignas(64) atomic_int count; _Alignas(64) atomic_int phase; };
+static struct ggml_cpu_gbar ggml_cpu_gbar[2];
+static void ggml_cpu_gbarrier(struct ggml_cpu_gbar * b, int n) {
+    const int ph = atomic_load_explicit(&b->phase, memory_order_relaxed);
+    if (atomic_fetch_add_explicit(&b->count, 1, memory_order_seq_cst) == n - 1) {
+        atomic_store_explicit(&b->count, 0, memory_order_relaxed);
+        atomic_fetch_add_explicit(&b->phase, 1, memory_order_seq_cst);
+        return;
+    }
+    while (atomic_load_explicit(&b->phase, memory_order_relaxed) == ph) {
+        ggml_thread_cpu_relax();
+    }
+    atomic_thread_fence(memory_order_seq_cst);
+}
+
 void ggml_barrier(struct ggml_threadpool * tp) {
     if (ggml_cpu_solo) {
+        return;
+    }
+    if (ggml_cpu_grp) {
+        const int nt = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
+        ggml_cpu_gbarrier(&ggml_cpu_gbar[ggml_cpu_grp - 1], ggml_cpu_grp == 1 ? ggml_cpu_grp_a : nt);
         return;
     }
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
@@ -3255,6 +3279,95 @@ static void ggml_cpu_elide_prepare(const struct ggml_cgraph * g) {
     ggml_cpu_elide_key = key;
 }
 
+// big = weight-streaming matmuls worth more threads (GGML_CPU_BIG_BYTES, default 8 MiB read per call)
+static long ggml_cpu_big_bytes = -1;
+static bool ggml_cpu_node_big(const struct ggml_tensor * n) {
+    if (n->op == GGML_OP_MUL_MAT) {
+        return ggml_nbytes(n->src[0]) >= (size_t) ggml_cpu_big_bytes;
+    }
+    if (n->op == GGML_OP_MUL_MAT_ID) {
+        const struct ggml_tensor * ids = n->src[2];
+        const int64_t used = MIN(ids->ne[0] * ids->ne[1], n->src[0]->ne[2]);
+        return (size_t) (ggml_nbytes(n->src[0]) / n->src[0]->ne[2] * used) >= (size_t) ggml_cpu_big_bytes;
+    }
+    return false;
+}
+static int ggml_cpu_next_node(const struct ggml_cgraph * g, int i) {
+    i++;
+    while (i < g->n_nodes && ggml_cpu_node_skip(g->nodes[i])) i++;
+    return i;
+}
+
+// group mode: threads [0, A) run every node; threads [A, nth) run only big nodes. The barrier after a node is
+// group A's own unless that node or the next compute node is big, then all threads meet.
+static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct ggml_compute_params params) {
+    struct ggml_threadpool * tp = state->threadpool;
+    const struct ggml_cgraph * cgraph = tp->cgraph;
+    const struct ggml_cplan  * cplan  = tp->cplan;
+    const int nth = params.nth, A = ggml_cpu_grp_a, ith = state->ith;
+    const bool in_a = ith < A;
+
+    for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
+        struct ggml_tensor * node = cgraph->nodes[node_n];
+        if (ggml_cpu_node_skip(node)) {
+            continue;
+        }
+        const bool big = ggml_cpu_node_big(node);
+        int end = node_n;
+
+        if (big) {
+            struct ggml_compute_params pb = params;
+            pb.nth = nth;
+            ggml_cpu_grp = 2;
+            ggml_compute_forward(&pb, node);
+        } else if (in_a) {
+            struct ggml_compute_params pa = params;
+            pa.nth = A;
+            if (A > 1 && ggml_cpu_node_is_solo(node)) {
+                while (end + 1 < cgraph->n_nodes && (ggml_cpu_node_skip(cgraph->nodes[end + 1]) || ggml_cpu_node_is_solo(cgraph->nodes[end + 1]))) {
+                    end++;
+                }
+                if (ith == 0) {
+                    struct ggml_compute_params p1 = params;
+                    p1.nth = 1;
+                    ggml_cpu_solo = 1;
+                    for (int k = node_n; k <= end; k++) {
+                        if (!ggml_cpu_node_skip(cgraph->nodes[k])) ggml_compute_forward(&p1, cgraph->nodes[k]);
+                    }
+                    ggml_cpu_solo = 0;
+                }
+            } else {
+                ggml_cpu_grp = 1;
+                const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &pa, cplan);
+                if (n_fused > 0) {
+                    end = node_n + n_fused;
+                } else {
+                    ggml_compute_forward(&pa, node);
+                }
+            }
+        } else {
+            // group B skips small nodes one by one; a solo run or fused run of small nodes never ends in a big
+            // one, so checking each skipped node's successor finds exactly the all-barriers group A takes
+        }
+        node_n = end;
+
+        const int next = ggml_cpu_next_node(cgraph, node_n);
+        if (next >= cgraph->n_nodes) {
+            break;
+        }
+        if (big || ggml_cpu_node_big(cgraph->nodes[next])) {
+            ggml_cpu_grp = 2;
+            ggml_barrier(tp);
+        } else if (in_a) {
+            ggml_cpu_grp = 1;
+            ggml_barrier(tp);
+        }
+    }
+    ggml_cpu_grp = 2;
+    ggml_barrier(tp);
+    ggml_cpu_grp = 0;
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3282,6 +3395,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #else
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
+
+    if (ggml_cpu_grp_a > 0 && ggml_cpu_grp_a < params.nth) {
+        ggml_graph_compute_groups(state, params);
+#ifdef GGML_USE_CPU_RISCV64_SPACEMIT
+        ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
+#endif
+        return 0;
+    }
 
     int elided = 0;
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
@@ -3618,6 +3739,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     ggml_cpu_dump_graph(cgraph);
     if (ggml_cpu_solo_bytes < 0) { const char * e = getenv("GGML_CPU_SOLO_BYTES"); ggml_cpu_solo_bytes = e ? atol(e) : 65536; }
     if (ggml_cpu_elide < 0) { const char * e = getenv("GGML_CPU_ELIDE"); ggml_cpu_elide = e ? atoi(e) : 0; }
+    if (ggml_cpu_grp_a < 0) { const char * e = getenv("GGML_CPU_GROUP_A"); ggml_cpu_grp_a = e ? atoi(e) : 0; }
+    if (ggml_cpu_big_bytes < 0) { const char * e = getenv("GGML_CPU_BIG_BYTES"); ggml_cpu_big_bytes = e ? atol(e) : 8l << 20; }
     if (ggml_cpu_elide) ggml_cpu_elide_prepare(cgraph);
     if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") != NULL; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); } }
     ggml_cpu_init();
