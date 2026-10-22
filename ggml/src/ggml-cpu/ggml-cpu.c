@@ -3461,10 +3461,13 @@ static long ggml_cpu_big_bytes = -1;
 
 // in-process A/B: with GGML_CPU_AB=<feature> the feature is off / on for alternate graphs of >= 1000 nodes
 // (decode steps share one model load, so memory placement is the same for both), mean wall time per state at exit.
+// The first GGML_CPU_AB_SKIP (default 2) such graphs, one per state, are not counted: llama-bench's warmup run and the
+// first call of each path (one-time buffer allocation, cached weight conversions) are slow, and counting them in one
+// state only made features that do nothing look 3-7% faster on prefill.
 // features: mmid_fast (AMX MUL_MAT_ID few-row path), group (GGML_CPU_GROUP_A),
 // nosplitk (AMX M=1 split-K off), siblings (GGML_CPU_SIBLINGS), glu (GGML_CPU_FUSE_GLU), moe_shared (GGML_CPU_MOE_SHARED)
 static const char * ggml_cpu_ab_feat = NULL;
-static int    ggml_cpu_ab_state = 0, ggml_cpu_ab_init = 0;
+static int    ggml_cpu_ab_state = 0, ggml_cpu_ab_init = 0, ggml_cpu_ab_skip = 2;
 static double ggml_cpu_ab_t[2];
 static long   ggml_cpu_ab_n[2];
 int ggml_cpu_ab_pick(const char * feature, int dflt) {
@@ -3948,6 +3951,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         ggml_cpu_ab_init = 1;
         ggml_cpu_ab_feat = getenv("GGML_CPU_AB");
         if (ggml_cpu_ab_feat) atexit(ggml_cpu_ab_dump);
+        if (getenv("GGML_CPU_AB_SKIP")) ggml_cpu_ab_skip = atoi(getenv("GGML_CPU_AB_SKIP"));
     }
     const bool ab_count = ggml_cpu_ab_feat && cgraph->n_nodes >= 1000;
     const double ab_t0 = ab_count ? opprof_now() : 0;
@@ -4047,8 +4051,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     }
 
     if (ab_count) {
-        ggml_cpu_ab_t[ggml_cpu_ab_state] += opprof_now() - ab_t0;
-        ggml_cpu_ab_n[ggml_cpu_ab_state]++;
+        if (ggml_cpu_ab_skip > 0) {
+            ggml_cpu_ab_skip--;
+        } else {
+            ggml_cpu_ab_t[ggml_cpu_ab_state] += opprof_now() - ab_t0;
+            ggml_cpu_ab_n[ggml_cpu_ab_state]++;
+        }
         ggml_cpu_ab_state ^= 1;
     }
 
