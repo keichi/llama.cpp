@@ -3464,19 +3464,37 @@ static long ggml_cpu_big_bytes = -1;
 // The first GGML_CPU_AB_SKIP (default 2) such graphs, one per state, are not counted: llama-bench's warmup run and the
 // first call of each path (one-time buffer allocation, cached weight conversions) are slow, and counting them in one
 // state only made features that do nothing look 3-7% faster on prefill.
+// Graphs go in pairs, off/on in random order per pair: plain alternation put the first (slow) token of every
+// llama-bench repetition (64 tokens) into the same state, 0.7-1% against "on" on decode. The median ratio is also
+// printed (insensitive to those few slow graphs).
 // features: mmid_fast (AMX MUL_MAT_ID few-row path), group (GGML_CPU_GROUP_A),
 // nosplitk (AMX M=1 split-K off), siblings (GGML_CPU_SIBLINGS), glu (GGML_CPU_FUSE_GLU), moe_shared (GGML_CPU_MOE_SHARED)
 static const char * ggml_cpu_ab_feat = NULL;
 static int    ggml_cpu_ab_state = 0, ggml_cpu_ab_init = 0, ggml_cpu_ab_skip = 2;
 static double ggml_cpu_ab_t[2];
 static long   ggml_cpu_ab_n[2];
+#define GGML_CPU_AB_MAXN 8192
+static float  ggml_cpu_ab_v[2][GGML_CPU_AB_MAXN];
+static int    ggml_cpu_ab_pair = 0;
+static uint32_t ggml_cpu_ab_rng = 2463534242u;
+static int ggml_cpu_ab_cmpf(const void * a, const void * b) {
+    const float x = *(const float *) a, y = *(const float *) b;
+    return (x > y) - (x < y);
+}
+static double ggml_cpu_ab_median(int st) {
+    const int n = (int) MIN(ggml_cpu_ab_n[st], GGML_CPU_AB_MAXN);
+    if (n == 0) return 0;
+    qsort(ggml_cpu_ab_v[st], n, sizeof(float), ggml_cpu_ab_cmpf);
+    return n % 2 ? ggml_cpu_ab_v[st][n / 2] : 0.5 * (ggml_cpu_ab_v[st][n / 2 - 1] + ggml_cpu_ab_v[st][n / 2]);
+}
 int ggml_cpu_ab_pick(const char * feature, int dflt) {
     return ggml_cpu_ab_feat && strcmp(feature, ggml_cpu_ab_feat) == 0 ? ggml_cpu_ab_state : dflt;
 }
 static void ggml_cpu_ab_dump(void) {
     const double m0 = ggml_cpu_ab_n[0] ? 1e3 * ggml_cpu_ab_t[0] / ggml_cpu_ab_n[0] : 0, m1 = ggml_cpu_ab_n[1] ? 1e3 * ggml_cpu_ab_t[1] / ggml_cpu_ab_n[1] : 0;
-    fprintf(stderr, "ggml_cpu_ab %s: off n=%ld %.3f ms | on n=%ld %.3f ms | on/off %.4f\n", ggml_cpu_ab_feat,
-            ggml_cpu_ab_n[0], m0, ggml_cpu_ab_n[1], m1, m0 > 0 ? m1 / m0 : 0);
+    const double d0 = ggml_cpu_ab_median(0), d1 = ggml_cpu_ab_median(1);
+    fprintf(stderr, "ggml_cpu_ab %s: off n=%ld %.3f ms | on n=%ld %.3f ms | on/off %.4f | median on/off %.4f\n", ggml_cpu_ab_feat,
+            ggml_cpu_ab_n[0], m0, ggml_cpu_ab_n[1], m1, m0 > 0 ? m1 / m0 : 0, d0 > 0 ? d1 / d0 : 0);
 }
 
 static bool ggml_cpu_node_big(const struct ggml_tensor * n) {
@@ -4053,11 +4071,19 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     if (ab_count) {
         if (ggml_cpu_ab_skip > 0) {
             ggml_cpu_ab_skip--;
+            ggml_cpu_ab_state ^= 1;
         } else {
-            ggml_cpu_ab_t[ggml_cpu_ab_state] += opprof_now() - ab_t0;
+            const double dt = opprof_now() - ab_t0;
+            if (ggml_cpu_ab_n[ggml_cpu_ab_state] < GGML_CPU_AB_MAXN) ggml_cpu_ab_v[ggml_cpu_ab_state][ggml_cpu_ab_n[ggml_cpu_ab_state]] = (float) dt;
+            ggml_cpu_ab_t[ggml_cpu_ab_state] += dt;
             ggml_cpu_ab_n[ggml_cpu_ab_state]++;
+            if (ggml_cpu_ab_pair ^= 1) {
+                ggml_cpu_ab_state ^= 1;  // second graph of the pair
+            } else {
+                ggml_cpu_ab_rng ^= ggml_cpu_ab_rng << 13; ggml_cpu_ab_rng ^= ggml_cpu_ab_rng >> 17; ggml_cpu_ab_rng ^= ggml_cpu_ab_rng << 5;
+                ggml_cpu_ab_state = ggml_cpu_ab_rng & 1;  // order of the next pair
+            }
         }
-        ggml_cpu_ab_state ^= 1;
     }
 
     return ret;
