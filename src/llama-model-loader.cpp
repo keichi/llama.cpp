@@ -1612,9 +1612,15 @@ static int llama_load_cpus_now() {
     CPU_ZERO(&s);
     return sched_getaffinity(0, sizeof(s), &s) == 0 ? CPU_COUNT(&s) : -1;
 }
+
+static int llama_load_reader_cpus() {
+    const cpu_set_t * set = llama_load_cpus();
+    return set ? CPU_COUNT(set) : -1;
+}
 #else
 static void llama_load_thread_unbind() {}
 static int llama_load_cpus_now() { return -1; }
+static int llama_load_reader_cpus() { return -1; }
 #endif
 
 // thread-summed time of the direct I/O preads and copies (LLAMA_LOAD_TIME)
@@ -1996,12 +2002,7 @@ bool llama_model_loader::load_all_data(
 
     if (load_time) {
         LLAMA_LOG_INFO("%s: staging alloc %.1f s, read %.1f s, tensor_set %.1f s (threads %d, reuse %d; loading thread on %d CPUs, readers on %d)\n", __func__,
-            t_alloc / 1e6, t_read / 1e6, t_set / 1e6, load_threads, (int) reuse_buf, llama_load_cpus_now(),
-#if defined(__linux__)
-            llama_load_cpus() ? CPU_COUNT(llama_load_cpus()) : -1);
-#else
-            -1);
-#endif
+            t_alloc / 1e6, t_read / 1e6, t_set / 1e6, load_threads, (int) reuse_buf, llama_load_cpus_now(), llama_load_reader_cpus());
         if (llama_dio_bytes > 0) {
             LLAMA_LOG_INFO("%s: direct I/O, summed over threads: pread %.1f s, copy %.1f s, %.1f GiB read\n", __func__,
                 llama_dio_t_read / 1e6, llama_dio_t_copy / 1e6, llama_dio_bytes / (double) (1ull << 30));
