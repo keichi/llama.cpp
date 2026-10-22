@@ -22,6 +22,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1564,6 +1568,32 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
 // - direct I/O: 64 MiB pieces round-robin over the threads; each thread reads its piece widened to the alignment into
 //   its own aligned buffer (kept across calls) and copies the wanted part out. O_DIRECT bypasses the page cache, so
 //   reads scale with threads and stripes (16 threads, stripe count 16: 23 GB/s vs 3.3 GB/s with one thread, one stripe)
+#if defined(__linux__)
+// CPUs the process may run on, taken when the library is loaded: OpenMP (OMP_PROC_BIND) later binds the initial
+// thread - the one loading the model - to a single core at its first parallel region (the AMX weight conversion), and
+// threads created after that would inherit that one core
+static struct llama_load_cpus {
+    cpu_set_t set;
+    bool ok;
+    llama_load_cpus() { CPU_ZERO(&set); ok = sched_getaffinity(0, sizeof(set), &set) == 0; }
+} llama_load_cpus_at_start;
+
+static void llama_load_thread_unbind() {
+    if (llama_load_cpus_at_start.ok) {
+        pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &llama_load_cpus_at_start.set);
+    }
+}
+
+static int llama_load_cpus_now() {
+    cpu_set_t s;
+    CPU_ZERO(&s);
+    return sched_getaffinity(0, sizeof(s), &s) == 0 ? CPU_COUNT(&s) : -1;
+}
+#else
+static void llama_load_thread_unbind() {}
+static int llama_load_cpus_now() { return -1; }
+#endif
+
 // thread-summed time of the direct I/O preads and copies (LLAMA_LOAD_TIME)
 static std::atomic<int64_t> llama_dio_t_read{0}, llama_dio_t_copy{0}, llama_dio_bytes{0};
 
@@ -1579,6 +1609,7 @@ static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off,
             const size_t chunk = (len + nth - 1) / nth;
             for (int t = 0; t < nth; t++) {
                 threads.emplace_back([&, t] {
+                    llama_load_thread_unbind();
                     size_t b = std::min(len, (size_t) t * chunk), e = std::min(len, b + chunk);
                     while (b < e) {
                         const ssize_t r = pread(fd, (char *) dst + b, e - b, (off_t) (off + b));
@@ -1597,6 +1628,7 @@ static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off,
                 const size_t npieces = (a1 - a0 + P - 1) / P;
                 for (int t = 0; t < nth; t++) {
                     threads.emplace_back([&, t] {
+                    llama_load_thread_unbind();
                         for (size_t i = t; i < npieces; i += nth) {
                             const size_t as = a0 + i * P, ae = std::min(a1, as + P);
                             uint8_t * d = (uint8_t *) dst - (off - as);
@@ -1637,6 +1669,7 @@ static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off,
             const size_t npieces = (len + P - 1) / P;
             for (int t = 0; t < nth; t++) {
                 threads.emplace_back([&, t] {
+                    llama_load_thread_unbind();
                     uint8_t * buf = bufs[t].get();
                     for (size_t i = t; i < npieces; i += nth) {
                         const size_t ps = off + i * P, pe = std::min(off + len, ps + P);
@@ -1980,8 +2013,13 @@ bool llama_model_loader::load_all_data(
     }
 
     if (load_time) {
-        LLAMA_LOG_INFO("%s: staging alloc %.1f s, read %.1f s, tensor_set %.1f s (threads %d, reuse %d)\n", __func__,
-            t_alloc / 1e6, t_read / 1e6, t_set / 1e6, load_threads, (int) reuse_buf);
+        LLAMA_LOG_INFO("%s: staging alloc %.1f s, read %.1f s, tensor_set %.1f s (threads %d, reuse %d; loading thread on %d CPUs, process %d)\n", __func__,
+            t_alloc / 1e6, t_read / 1e6, t_set / 1e6, load_threads, (int) reuse_buf, llama_load_cpus_now(),
+#if defined(__linux__)
+            llama_load_cpus_at_start.ok ? CPU_COUNT(&llama_load_cpus_at_start.set) : -1);
+#else
+            -1);
+#endif
         if (llama_dio_bytes > 0) {
             LLAMA_LOG_INFO("%s: direct I/O, summed over threads: pread %.1f s, copy %.1f s, %.1f GiB read\n", __func__,
                 llama_dio_t_read / 1e6, llama_dio_t_copy / 1e6, llama_dio_bytes / (double) (1ull << 30));
