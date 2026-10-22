@@ -2485,10 +2485,13 @@ static inline void amx_dequant_q8_0_tile_bf16(ggml_bf16_t * RESTRICT out, const 
     const __m512i odd  = _mm512_set_epi32(31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
     for (int g = 0; g < 8; ++g) {
         const __m512i q = _mm512_loadu_si512((const __m512i *) (packed + g * 64));  // 16 cols x 4 k
-        __m512 f[4];
-        for (int c = 0; c < 4; ++c) {
-            f[c] = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(q, c))), sc[c]);
-        }
+        // the extract index must be an immediate (a loop index only compiles when the loop gets unrolled)
+        const __m512 f[4] = {
+            _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(q, 0))), sc[0]),
+            _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(q, 1))), sc[1]),
+            _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(q, 2))), sc[2]),
+            _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(q, 3))), sc[3]),
+        };
         // bf16 in (col, k) order: lo = cols 0..7, hi = cols 8..15
         const __m512i lo = (__m512i) _mm512_cvtne2ps_pbh(f[1], f[0]);
         const __m512i hi = (__m512i) _mm512_cvtne2ps_pbh(f[3], f[2]);
