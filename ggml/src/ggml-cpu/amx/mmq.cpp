@@ -3294,7 +3294,7 @@ static void amx_mm_bf16_multi(const ggml_compute_params * params, struct ggml_te
 static bool amx_mm_bf16_multi_ok(struct ggml_tensor * const * dsts, int nw) {
     static const int bf16_env = getenv("GGML_AMX_BF16") ? atoi(getenv("GGML_AMX_BF16")) : 0;
     static const int sib_env  = getenv("GGML_AMX_BF16_SIB") ? atoi(getenv("GGML_AMX_BF16_SIB")) : 1;
-    if (!bf16_env || !sib_env || nw < 2 || nw > 4) return false;
+    if (!bf16_env || !ggml_cpu_ab_pick("bf16sib", sib_env) || nw < 2 || nw > 4) return false;
     const struct ggml_tensor * x = dsts[0]->src[1];
     for (int w = 0; w < nw; ++w) {
         const struct ggml_tensor * d = dsts[w], * a = d->src[0];
