@@ -8,12 +8,18 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
 #include <future>
 #include <regex>
+#include <thread>
 #include <unordered_set>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1550,6 +1556,38 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
+// read len bytes at file offset off with nth threads (pread on disjoint ranges); falls back to the file's own read
+// when there is one thread, direct I/O or no pread. LLAMA_LOAD_THREADS = number of threads (default 1)
+static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off, int nth) {
+#if !defined(_WIN32)
+    if (nth > 1 && !file->has_direct_io() && len >= (64u << 20)) {
+        const int fd = file->file_id();
+        const size_t chunk = (len + nth - 1) / nth;
+        std::vector<std::thread> threads;
+        std::vector<int> err(nth, 0);
+        for (int t = 0; t < nth; t++) {
+            threads.emplace_back([&, t] {
+                size_t b = std::min(len, (size_t) t * chunk), e = std::min(len, b + chunk);
+                while (b < e) {
+                    const ssize_t r = pread(fd, (char *) dst + b, e - b, (off_t) (off + b));
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) { err[t] = r < 0 ? errno : -1; return; }
+                    b += (size_t) r;
+                }
+            });
+        }
+        for (auto & th : threads) th.join();
+        for (int t = 0; t < nth; t++) {
+            if (err[t]) throw std::runtime_error(format("pread error: %s", err[t] > 0 ? strerror(err[t]) : "unexpected end of file"));
+        }
+        return;
+    }
+#endif
+    GGML_UNUSED(nth);
+    file->seek(off, SEEK_SET);
+    file->read_raw(dst, len);
+}
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         std::vector<ggml_backend_buffer_t> & bufs,
@@ -1663,6 +1701,15 @@ bool llama_model_loader::load_all_data(
             ggml_backend_name(upload_backend));
     }
 
+    // LLAMA_LOAD_THREADS: threads for reading a tensor (default 1); LLAMA_LOAD_REUSE_BUF=1: one staging buffer for
+    // all staged tensors (sized by the first, i.e. biggest one) instead of a fresh allocation per tensor, whose pages
+    // the kernel zeroes every time; LLAMA_LOAD_TIME=1: print the time of staging allocation, reads and tensor_set
+    static const int  load_threads = getenv("LLAMA_LOAD_THREADS") ? std::max(1, atoi(getenv("LLAMA_LOAD_THREADS"))) : 1;
+    static const bool reuse_buf    = getenv("LLAMA_LOAD_REUSE_BUF") && atoi(getenv("LLAMA_LOAD_REUSE_BUF")) != 0;
+    static const bool load_time    = getenv("LLAMA_LOAD_TIME") && atoi(getenv("LLAMA_LOAD_TIME")) != 0;
+    int64_t t_alloc = 0, t_read = 0, t_set = 0;
+    std::vector<no_init<uint8_t>> staging;
+
     std::vector<ggml_tensor *> tensors;
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         tensors.push_back(cur);
@@ -1738,8 +1785,9 @@ bool llama_model_loader::load_all_data(
             const auto & file = files.at(weight->idx);
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
-                file->seek(weight->offs, SEEK_SET);
-                file->read_raw(cur->data, n_size);
+                const int64_t t0 = ggml_time_us();
+                llama_read_at(file.get(), cur->data, n_size, weight->offs, load_threads);
+                t_read += ggml_time_us() - t0;
                 if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
                         return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
@@ -1800,12 +1848,22 @@ bool llama_model_loader::load_all_data(
                         buffer_idx %= n_buffers;
                     }
                 } else {
-                    // scoped to one tensor so only one staging buffer is alive at a time
-                    std::vector<no_init<uint8_t>> read_buf(n_size);
-                    file->seek(weight->offs, SEEK_SET);
-                    file->read_raw(read_buf.data(), n_size);
-                    ggml_backend_tensor_set(cur, read_buf.data(), 0, n_size);
-                    if (check_tensors && !ggml_validate_row_data(cur->type, read_buf.data(), n_size)) {
+                    // scoped to one tensor so only one staging buffer is alive at a time (or one reused buffer)
+                    const int64_t t0 = ggml_time_us();
+                    std::vector<no_init<uint8_t>> read_buf;
+                    if (reuse_buf) {
+                        if (staging.size() < n_size) staging.resize(n_size);
+                    } else {
+                        read_buf.resize(n_size);
+                    }
+                    uint8_t * dst = reuse_buf ? (uint8_t *) staging.data() : (uint8_t *) read_buf.data();
+                    const int64_t t1 = ggml_time_us();
+                    llama_read_at(file.get(), dst, n_size, weight->offs, load_threads);
+                    const int64_t t2 = ggml_time_us();
+                    ggml_backend_tensor_set(cur, dst, 0, n_size);
+                    const int64_t t3 = ggml_time_us();
+                    t_alloc += t1 - t0; t_read += t2 - t1; t_set += t3 - t2;
+                    if (check_tensors && !ggml_validate_row_data(cur->type, dst, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                     }
                 }
@@ -1813,6 +1871,11 @@ bool llama_model_loader::load_all_data(
         }
 
         size_done += n_size;
+    }
+
+    if (load_time) {
+        LLAMA_LOG_INFO("%s: staging alloc %.1f s, read %.1f s, tensor_set %.1f s (threads %d, reuse %d)\n", __func__,
+            t_alloc / 1e6, t_read / 1e6, t_set / 1e6, load_threads, (int) reuse_buf);
     }
 
     // free temporary resources used for async uploads

@@ -2364,8 +2364,27 @@ void ggml_backend_amx_convert_weight(struct ggml_tensor * tensor, const void * d
     const int K = tensor->ne[0]; // ne0: in_features
     const int N = tensor->ne[1]; // ne1: out_features
 
+    // GGML_AMX_CONVERT_FLAT=1: one parallel region over (expert, column tile) instead of one per expert; MoE
+    // weights have 512 experts of only N/16 = 40-160 tiles each, too little work per region for all threads
+    static const bool flat = getenv("GGML_AMX_CONVERT_FLAT") && atoi(getenv("GGML_AMX_CONVERT_FLAT")) != 0;
     GGML_DISPATCH_QTYPES(TYPE, [&] {
         const size_t packed_size = (size_t) N * get_row_size<type, blck_size>(K);
+        if (flat && tensor->ne[2] > 1) {
+            const int NB = N / TILE_N, KB = K / blck_size;
+            const int TILE_SIZE = get_tile_size<type>();
+            parallel_for((int) (tensor->ne[2] * NB), [&](int begin, int end) {
+                for (int i = begin; i < end; ++i) {
+                    const int64_t e = i / NB;
+                    const int n = i % NB;
+                    char * packed_B = (char *) tensor->data + e * packed_size;
+                    const type * B = (const type *) ((const char *) data + e * tensor->nb[2]);
+                    for (int k = 0; k < KB; ++k) {
+                        pack_B(packed_B + PACKED_INDEX(n, k, KB, TILE_SIZE), &B[n * TILE_N * KB + k], KB);
+                    }
+                }
+            });
+            return;
+        }
         for (int64_t e = 0; e < tensor->ne[2]; ++e) {
             convert_B_packed_format<type, blck_size>((char *)tensor->data + e * packed_size,
                 (const type *)((const char *)data + e * tensor->nb[2]), N, K);
