@@ -3163,6 +3163,14 @@ static int ggml_cpu_sibling_count(const struct ggml_cgraph * g, int i) {
 #endif
 }
 
+// node k is swiglu(nodes[a], nodes[b]) and the only reader of both
+static bool ggml_cpu_is_swiglu_of(const struct ggml_cgraph * g, int k, int a, int b) {
+    const struct ggml_tensor * t = g->nodes[k];
+    return t->op == GGML_OP_GLU && ggml_get_glu_op(t) == GGML_GLU_OP_SWIGLU && ggml_get_op_params_i32(t, 1) == 0 &&
+        t->src[0] == g->nodes[a] && t->src[1] == g->nodes[b] && t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, g->nodes[a]) &&
+        (t->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_node_has_n_uses(g, a, 1) && ggml_node_has_n_uses(g, b, 1);
+}
+
 // siblings plus, for a gate/up pair, the swiglu that consumes only them (GGML_CPU_FUSE_GLU=0 disables, A/B: glu)
 static int ggml_cpu_fuse_glu_env = -1;
 static int ggml_cpu_sibling_span(const struct ggml_cgraph * g, int i, int * nsib, struct ggml_tensor ** glu) {
@@ -3171,14 +3179,8 @@ static int ggml_cpu_sibling_span(const struct ggml_cgraph * g, int i, int * nsib
     if (*nsib != 2 || i + 2 >= g->n_nodes) return *nsib;
     if (ggml_cpu_fuse_glu_env < 0) { const char * e = getenv("GGML_CPU_FUSE_GLU"); ggml_cpu_fuse_glu_env = e ? atoi(e) : 1; }
     if (!ggml_cpu_ab_pick("glu", ggml_cpu_fuse_glu_env)) return *nsib;
-    struct ggml_tensor * t = g->nodes[i + 2];
-    if (t->op != GGML_OP_GLU || ggml_get_glu_op(t) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(t, 1) != 0 ||
-        t->src[0] != g->nodes[i] || t->src[1] != g->nodes[i + 1] || t->type != GGML_TYPE_F32 ||
-        (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_are_same_shape(t, g->nodes[i]) ||
-        !ggml_node_has_n_uses(g, i, 1) || !ggml_node_has_n_uses(g, i + 1, 1)) {
-        return *nsib;
-    }
-    *glu = t;
+    if (!ggml_cpu_is_swiglu_of(g, i + 2, i, i + 1)) return *nsib;
+    *glu = g->nodes[i + 2];
     return 3;
 }
 
@@ -3186,12 +3188,6 @@ static int ggml_cpu_sibling_span(const struct ggml_cgraph * g, int i, int * nsib
 // moe_hook): kind 0 = exp gate, exp up, exp swiglu, sh gate, sh up, sh swiglu; kind 1 = exp down, sh down.
 // GGML_CPU_MOE_SHARED=0 disables (A/B: moe_shared)
 static int ggml_cpu_moe_shared_env = -1;
-static bool ggml_cpu_is_swiglu_of(const struct ggml_cgraph * g, int k, int a, int b) {
-    const struct ggml_tensor * t = g->nodes[k];
-    return t->op == GGML_OP_GLU && ggml_get_glu_op(t) == GGML_GLU_OP_SWIGLU && ggml_get_op_params_i32(t, 1) == 0 &&
-        t->src[0] == g->nodes[a] && t->src[1] == g->nodes[b] && t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, g->nodes[a]) &&
-        (t->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_node_has_n_uses(g, a, 1) && ggml_node_has_n_uses(g, b, 1);
-}
 // computing nodes [i, i + n) in one pass is only safe if no later node's output overlaps the input of an earlier one:
 // the graph allocator may give a node the memory of a tensor whose last reader came just before it
 static bool ggml_cpu_run_alias_free(const struct ggml_cgraph * g, int i, int n) {
@@ -3467,8 +3463,7 @@ static long ggml_cpu_big_bytes = -1;
 // Graphs go in pairs, off/on in random order per pair: plain alternation put the first (slow) token of every
 // llama-bench repetition (64 tokens) into the same state, 0.7-1% against "on" on decode. The median ratio is also
 // printed (insensitive to those few slow graphs).
-// features: mmid_fast (AMX MUL_MAT_ID few-row path), group (GGML_CPU_GROUP_A),
-// nosplitk (AMX M=1 split-K off), siblings (GGML_CPU_SIBLINGS), glu (GGML_CPU_FUSE_GLU), moe_shared (GGML_CPU_MOE_SHARED)
+// Feature names: see the ggml_cpu_ab_pick call sites.
 static const char * ggml_cpu_ab_feat = NULL;
 static int    ggml_cpu_ab_state = 0, ggml_cpu_ab_init = 0, ggml_cpu_ab_skip = 2;
 static double ggml_cpu_ab_t[2];
@@ -3514,13 +3509,36 @@ static int ggml_cpu_next_node(const struct ggml_cgraph * g, int i) {
     return i;
 }
 
+// solo segment: thread 0 alone runs node_n and the following small (or skipped) nodes; every thread computes the
+// same end. With prof, thread 0 accounts each node to the op profiler.
+static int ggml_cpu_solo_run(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_compute_params * params, bool prof) {
+    int end = node_n;
+    while (end + 1 < cgraph->n_nodes && (ggml_cpu_node_skip(cgraph->nodes[end + 1]) || ggml_cpu_node_is_solo(cgraph->nodes[end + 1]))) {
+        end++;
+    }
+    if (params->ith == 0) {
+        struct ggml_compute_params p1 = *params;
+        p1.nth = 1;
+        ggml_cpu_solo = 1;
+        for (int k = node_n; k <= end; k++) {
+            struct ggml_tensor * nk = cgraph->nodes[k];
+            if (ggml_cpu_node_skip(nk)) continue;
+            const double q0 = prof ? opprof_now() : 0;
+            ggml_compute_forward(&p1, nk);
+            if (prof) { const double q = opprof_now() - q0; const int kk = opprof_key(nk); opprof_comp[kk] += q; opprof_tot[kk] += q; opprof_cnt[kk]++; }
+        }
+        ggml_cpu_solo = 0;
+    }
+    return end;
+}
+
 // group mode: threads [0, A) run every node; threads [A, nth) run only big nodes. The barrier after a node is
 // group A's own unless that node or the next compute node is big, then all threads meet.
 static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct ggml_compute_params params) {
     struct ggml_threadpool * tp = state->threadpool;
     const struct ggml_cgraph * cgraph = tp->cgraph;
     const struct ggml_cplan  * cplan  = tp->cplan;
-    const int nth = params.nth, A = ggml_cpu_grp_now, ith = state->ith;
+    const int A = ggml_cpu_grp_now, ith = state->ith;
     const bool in_a = ith < A;
 
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
@@ -3532,27 +3550,14 @@ static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct 
         int end = node_n;
 
         if (big) {
-            struct ggml_compute_params pb = params;
-            pb.nth = nth;
             ggml_cpu_grp = 2;
-            end = node_n + ggml_cpu_try_fuse_ops(cgraph, node_n, &pb, cplan);
-            if (end == node_n) ggml_compute_forward(&pb, node);
+            end = node_n + ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+            if (end == node_n) ggml_compute_forward(&params, node);
         } else if (in_a) {
             struct ggml_compute_params pa = params;
             pa.nth = A;
             if (A > 1 && ggml_cpu_node_is_solo(node)) {
-                while (end + 1 < cgraph->n_nodes && (ggml_cpu_node_skip(cgraph->nodes[end + 1]) || ggml_cpu_node_is_solo(cgraph->nodes[end + 1]))) {
-                    end++;
-                }
-                if (ith == 0) {
-                    struct ggml_compute_params p1 = params;
-                    p1.nth = 1;
-                    ggml_cpu_solo = 1;
-                    for (int k = node_n; k <= end; k++) {
-                        if (!ggml_cpu_node_skip(cgraph->nodes[k])) ggml_compute_forward(&p1, cgraph->nodes[k]);
-                    }
-                    ggml_cpu_solo = 0;
-                }
+                end = ggml_cpu_solo_run(cgraph, node_n, &params, false);
             } else {
                 ggml_cpu_grp = 1;
                 const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &pa, cplan);
@@ -3562,10 +3567,9 @@ static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct 
                     ggml_compute_forward(&pa, node);
                 }
             }
-        } else {
-            // group B skips small nodes one by one; a solo run or fused run of small nodes never ends in a big
-            // one, so checking each skipped node's successor finds exactly the all-barriers group A takes
         }
+        // (group B skips small nodes one by one; a solo run or fused run of small nodes never ends in a big
+        // one, so checking each skipped node's successor finds exactly the all-barriers group A takes)
         node_n = end;
 
         const int next = ggml_cpu_next_node(cgraph, node_n);
@@ -3649,25 +3653,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         // Try fused ops, fall back to normal compute
         const int prof = state->ith == 0 && opprof_on > 0; const double pt0 = prof ? opprof_now() : 0; const int pk = opprof_key(node); const int pw = prof ? opprof_wkey(node) : -1;
         if (params.nth > 1 && ggml_cpu_node_is_solo(node)) {
-            // extend the run over following small (or skipped) nodes; every thread computes the same end
-            int end = node_n;
-            while (end + 1 < cgraph->n_nodes && (ggml_cpu_node_skip(cgraph->nodes[end + 1]) || ggml_cpu_node_is_solo(cgraph->nodes[end + 1]))) {
-                end++;
-            }
-            if (state->ith == 0) {
-                struct ggml_compute_params p1 = params;
-                p1.nth = 1;
-                ggml_cpu_solo = 1;
-                for (int k = node_n; k <= end; k++) {
-                    struct ggml_tensor * nk = cgraph->nodes[k];
-                    if (ggml_cpu_node_skip(nk)) continue;
-                    const double q0 = prof ? opprof_now() : 0;
-                    ggml_compute_forward(&p1, nk);
-                    if (prof) { const double q = opprof_now() - q0; const int kk = opprof_key(nk); opprof_comp[kk] += q; opprof_tot[kk] += q; opprof_cnt[kk]++; }
-                }
-                ggml_cpu_solo = 0;
-            }
-            node_n = end;
+            node_n = ggml_cpu_solo_run(cgraph, node_n, &params, prof);
             if (state->ith == 0 && cplan->abort_callback && cplan->abort_callback(cplan->abort_callback_data)) {
                 atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
                 tp->ec = GGML_STATUS_ABORTED;
@@ -3994,16 +3980,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         for (int i = 0; i < cgraph->n_nodes; i++) {
             const struct ggml_tensor * n = cgraph->nodes[i];
             if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
-                if (n->src[1]->ne[1] * n->src[1]->ne[2] > max_m && n->op == GGML_OP_MUL_MAT) ggml_cpu_grp_now = 0;
-                if (n->op == GGML_OP_MUL_MAT_ID && n->src[2]->ne[1] > max_m) ggml_cpu_grp_now = 0;
+                const int64_t m = n->op == GGML_OP_MUL_MAT ? n->src[1]->ne[1] * n->src[1]->ne[2] : n->src[2]->ne[1];
+                if (m > max_m) ggml_cpu_grp_now = 0;
                 break;
             }
         }
     }
-    if (ggml_cpu_grp_now >= n_threads) {
-        ggml_cpu_grp_now = 0;
-    }
-
     bool disposable_threadpool = false;
 
     if (threadpool == NULL) {
