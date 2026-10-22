@@ -21,7 +21,6 @@
 
 #if defined(__gnu_linux__)
 #include <sys/syscall.h>
-#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -2535,125 +2534,6 @@ static inline void amx_store_c32(float * C, int ldc, int rows) {
     for (int rr = 0; rr < rows; ++rr) memcpy(C + (size_t) rr * ldc, ctmp + rr * 32, 32 * sizeof(float));
 }
 
-static void amx_mm_bf16(const ggml_compute_params * params, struct ggml_tensor * dst) {
-    const struct ggml_tensor * src0 = dst->src[0];
-    const struct ggml_tensor * src1 = dst->src[1];
-    const int M = dst->ne[1], N = dst->ne[0], K = src0->ne[0];
-    const int ldc = dst->nb[1] / sizeof(float);
-    const int KB = K / QK8_0;
-    const int TILE_SIZE = get_tile_size<block_q8_0>();
-    const int Mp = GGML_PAD(M, 32);
-    ggml_bf16_t * A = (ggml_bf16_t *) params->wdata;
-    GGML_ASSERT(params->wsize >= (size_t) Mp * K * sizeof(ggml_bf16_t));
-    // GGML_AMX_BF16_TIME=1: thread 0 / last thread print A conversion, barrier wait and the rest (us) per call
-    static const int tme = getenv("GGML_AMX_BF16_TIME") ? atoi(getenv("GGML_AMX_BF16_TIME")) : 0;
-    struct phase_timer {
-        int on, ith; int64_t t0, t1 = 0, t2 = 0; int K, N; const char * w; const char * x; int64_t xnb1; const char * xop; const char * xop0;
-        long flt0 = 0, flt1 = 0; int xnode[4] = {-9, -9, -9, -9}; int64_t tread = 0; const char * xop1 = "-";
-        static long minflt() {
-#if defined(__linux__)
-            struct rusage ru;
-            getrusage(RUSAGE_THREAD, &ru);
-            return ru.ru_minflt;
-#else
-            return 0;
-#endif
-        }
-        ~phase_timer() {
-            if (on) fprintf(stderr, "bf16time ith=%d K=%d N=%d conv %lld wait %lld rest %lld w=%s x=%s xnb1=%lld xop=%s<-%s convflt %ld xnode %d,%d,%d,%d preread %lld xop1=%s\n", ith, K, N,
-                (long long) (t1 - t0), (long long) (t2 - t1), (long long) (ggml_time_us() - t2), w, x, (long long) xnb1, xop, xop0, flt1 - flt0,
-                xnode[0], xnode[1], xnode[2], xnode[3], (long long) tread, xop1);
-        }
-    } pt { tme && (tme >= 2 || params->ith == 0 || params->ith == params->nth - 1), params->ith, tme ? ggml_time_us() : 0, 0, 0, K, N,
-           src0->name, src1->name, (int64_t) src1->nb[1], ggml_op_desc(src1),
-           src1->src[0] ? ggml_op_desc(src1->src[0]) : "-" };
-    if (pt.on) pt.flt0 = phase_timer::minflt();
-    if (pt.on && src1->src[0] && src1->src[0]->src[0]) pt.xop1 = ggml_op_desc(src1->src[0]->src[0]);
-    if (tme == 3) {
-        // read this thread's rows once before converting them: separates fetching the data from the conversion
-        int rb, re;
-        balance211(Mp, params->nth, params->ith, rb, re);
-        const int64_t tr0 = ggml_time_us();
-        __m512 acc = _mm512_setzero_ps();
-        for (int r = rb; r < re && r < M; ++r) {
-            const float * x = (const float *) ((const char *) src1->data + r * src1->nb[1]);
-            for (int k = 0; k + 16 <= K; k += 16) acc = _mm512_add_ps(acc, _mm512_loadu_ps(x + k));
-        }
-        volatile float sink = _mm512_reduce_add_ps(acc); (void) sink;
-        pt.tread = ggml_time_us() - tr0;
-        pt.t0 = ggml_time_us();
-    }
-#if defined(__linux__)
-    if (pt.on && params->ith == 0) {
-        // NUMA node of 4 pages of the input (start, 1/3, 2/3, end): move_pages with nodes = NULL only queries
-        void * pg[4];
-        const size_t nb = ggml_nbytes(src1);
-        for (int i = 0; i < 4; ++i) pg[i] = (void *) (((uintptr_t) src1->data + (i == 3 ? nb - 1 : nb * i / 3)) & ~(uintptr_t) 4095);
-        syscall(SYS_move_pages, 0, 4, pg, nullptr, pt.xnode, 0);
-    }
-#endif
-
-    // A -> bf16 (padding rows zero)
-    {
-        int rb, re;
-        balance211(Mp, params->nth, params->ith, rb, re);
-        for (int r = rb; r < re; ++r) {
-            ggml_bf16_t * a = A + (size_t) r * K;
-            if (r >= M) { memset(a, 0, K * sizeof(ggml_bf16_t)); continue; }
-            const float * x = (const float *) ((const char *) src1->data + r * src1->nb[1]);
-            int k = 0;
-            for (; k + 32 <= K; k += 32) {
-                _mm512_storeu_si512((__m512i *) (a + k), (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(x + k + 16), _mm512_loadu_ps(x + k)));
-            }
-            for (; k < K; ++k) a[k] = GGML_FP32_TO_BF16(x[k]);
-        }
-    }
-    if (pt.on) { pt.t1 = ggml_time_us(); pt.flt1 = phase_timer::minflt(); }
-    ggml_barrier(params->threadpool);
-    if (pt.on) pt.t2 = ggml_time_us();
-
-    const int NBc = N / 32, MB = Mp / 32;
-
-    const int MC = NBc >= params->nth ? 1 : std::max(1, std::min(MB, (2 * params->nth + NBc - 1) / NBc));  // row chunks per strip
-    int ib, ie;
-    balance211(NBc * MC, params->nth, params->ith, ib, ie);
-    if (ib >= ie) return;
-
-    amx_tile_config_bf16();
-
-    thread_local std::vector<ggml_bf16_t> Bt;  // [2 tiles][KB][512 bf16]
-    if (Bt.size() < (size_t) 2 * KB * 512) Bt.resize((size_t) 2 * KB * 512);
-    int strip = -1;
-    for (int i = ib; i < ie; ++i) {
-        const int cb = i / MC, mc = i % MC;
-        if (cb != strip) {
-            for (int t = 0; t < 2; ++t) {
-                for (int kb = 0; kb < KB; ++kb) {
-                    amx_dequant_q8_0_tile_bf16(Bt.data() + ((size_t) t * KB + kb) * 512,
-                        (const char *) src0->data + PACKED_INDEX(cb * 2 + t, kb, KB, TILE_SIZE));
-                }
-            }
-            strip = cb;
-        }
-        const int mb0 = (int) ((int64_t) mc * MB / MC), mb1 = (int) ((int64_t) (mc + 1) * MB / MC);
-        for (int mb = mb0; mb < mb1; ++mb) {
-            const int r = mb * 32;
-            _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
-            for (int kb = 0; kb < KB; ++kb) {
-                _tile_loadd(2, A + (size_t) r * K + kb * 32, K * sizeof(ggml_bf16_t));
-                _tile_loadd(3, A + (size_t) (r + 16) * K + kb * 32, K * sizeof(ggml_bf16_t));
-                _tile_loadd(0, Bt.data() + (size_t) kb * 512, 64);
-                _tile_loadd(1, Bt.data() + ((size_t) KB + kb) * 512, 64);
-                _tile_dpbf16ps(4, 2, 0);
-                _tile_dpbf16ps(5, 3, 0);
-                _tile_dpbf16ps(6, 2, 1);
-                _tile_dpbf16ps(7, 3, 1);
-            }
-            amx_store_c32((float *) dst->data + (size_t) r * ldc + cb * 32, ldc, M - r);
-        }
-    }
-}
-
 static void amx_mm_bf16_multi(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw);
 
 void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_tensor * dst) {
@@ -2662,20 +2542,10 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
     if (dst->src[0]->type == GGML_TYPE_Q8_0 && dst->ne[1] >= bf16_min_m && dst->ne[2] == 1 && dst->ne[3] == 1 &&
         dst->src[1]->type == GGML_TYPE_F32 && dst->ne[0] % 32 == 0 &&
         ggml_cpu_ab_pick("bf16", bf16_env)) {
-        // amx_mm_bf16_multi: the 2D grid for few strips, else (strip, 32-row block) items shared out evenly, the
-        // thread's strips dequantized once and row blocks outermost (whole strips per thread left 3 strips on some
-        // threads and 2 on others for attn_qkv: 320 strips, 128 threads). GGML_AMX_BF16_BAL=0 (A/B: bf16bal) and
-        // GGML_AMX_BF16_TIME use amx_mm_bf16 (whole strips per thread, row chunks for few strips)
-        static const int grid_env = getenv("GGML_AMX_BF16_GRID") ? atoi(getenv("GGML_AMX_BF16_GRID")) : 1;
-        static const int bal_env  = getenv("GGML_AMX_BF16_BAL") ? atoi(getenv("GGML_AMX_BF16_BAL")) : 1;
-        static const bool tme     = getenv("GGML_AMX_BF16_TIME") != nullptr;
-        const bool grid = grid_env && (grid_env >= 2 || dst->ne[0] / 32 < 2 * params->nth);
-        if (!tme && (grid || ggml_cpu_ab_pick("bf16bal", bal_env))) {
-            struct ggml_tensor * d1[1] = { dst };
-            amx_mm_bf16_multi(params, d1, 1);
-        } else {
-            amx_mm_bf16(params, dst);
-        }
+        // amx_mm_bf16_multi with one weight: the 2D grid for few strips, else (strip, 32-row block) items shared
+        // out evenly (whole strips per thread, the earlier split, was no faster in the model: A/B 0.99 / 1.01)
+        struct ggml_tensor * d1[1] = { dst };
+        amx_mm_bf16_multi(params, d1, 1);
         return;
     }
     struct ggml_tensor * src0 = dst->src[0];
