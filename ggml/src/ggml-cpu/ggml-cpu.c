@@ -575,7 +575,8 @@ static struct ggml_state g_state = {0};
 
 static _Thread_local int ggml_cpu_solo = 0;
 
-// thread groups (GGML_CPU_GROUP_A=n): the first n threads compute every node, the rest join only big matmuls.
+// thread groups (GGML_CPU_GROUP_A=n, default 32, 0 = off; only with more than n threads): the first n threads compute
+// every node, the rest join only big matmuls.
 // ggml_cpu_grp selects the barrier: 0 = whole pool (default path), 1 = group A only, 2 = all threads (group mode)
 static _Thread_local int ggml_cpu_grp = 0;
 static int ggml_cpu_grp_a = -1;
@@ -3948,8 +3949,8 @@ static void ggml_cpu_dump_graph(const struct ggml_cgraph * g) {
 
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_cpu_dump_graph(cgraph);
-    if (ggml_cpu_solo_bytes < 0) { const char * e = getenv("GGML_CPU_SOLO_BYTES"); ggml_cpu_solo_bytes = e ? atol(e) : 65536; }
-    if (ggml_cpu_grp_a < 0) { const char * e = getenv("GGML_CPU_GROUP_A"); ggml_cpu_grp_a = e ? atoi(e) : 0; }
+    if (ggml_cpu_solo_bytes < 0) { const char * e = getenv("GGML_CPU_SOLO_BYTES"); ggml_cpu_solo_bytes = e ? atol(e) : 16384; }
+    if (ggml_cpu_grp_a < 0) { const char * e = getenv("GGML_CPU_GROUP_A"); ggml_cpu_grp_a = e ? atoi(e) : 32; }
     if (ggml_cpu_big_bytes < 0) { const char * e = getenv("GGML_CPU_BIG_BYTES"); ggml_cpu_big_bytes = e ? atol(e) : 8l << 20; }
     if (!ggml_cpu_ab_init) {
         ggml_cpu_ab_init = 1;

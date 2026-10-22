@@ -2457,7 +2457,7 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
 // Q8_0 needs its per-32 block scales applied after every int8 tile product (tile store + AVX-512 rescale per K step),
 // which keeps AMX-INT8 far below its peak. Here the weights are dequantized to bf16 once per 32-column strip (scales
 // folded in) and the activations converted to bf16, so tdpbf16ps accumulates fp32 over all of K inside the tiles and
-// C is stored once. GGML_AMX_BF16=1 enables for M >= GGML_AMX_BF16_MIN_M (default 32) (A/B: bf16)
+// C is stored once. Used for M >= GGML_AMX_BF16_MIN_M (default 32); GGML_AMX_BF16=0 disables (A/B: bf16)
 static void amx_tile_config_bf16() {
     alignas(64) tile_config_t tc = {};
     tc.palette_id = 1;
@@ -2537,7 +2537,7 @@ static inline void amx_store_c32(float * C, int ldc, int rows) {
 static void amx_mm_bf16_multi(const ggml_compute_params * params, struct ggml_tensor * const * dsts, int nw);
 
 void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_tensor * dst) {
-    static const int bf16_env   = getenv("GGML_AMX_BF16") ? atoi(getenv("GGML_AMX_BF16")) : 0;
+    static const int bf16_env   = getenv("GGML_AMX_BF16") ? atoi(getenv("GGML_AMX_BF16")) : 1;
     static const int bf16_min_m = getenv("GGML_AMX_BF16_MIN_M") ? atoi(getenv("GGML_AMX_BF16_MIN_M")) : 32;
     if (dst->src[0]->type == GGML_TYPE_Q8_0 && dst->ne[1] >= bf16_min_m && dst->ne[2] == 1 && dst->ne[3] == 1 &&
         dst->src[1]->type == GGML_TYPE_F32 && dst->ne[0] % 32 == 0 &&
@@ -2655,9 +2655,9 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
         GGML_DISPATCH_QTYPES(TYPE, [&] {
             const int KB = K / blck_size;
             const int work = (int) n_batch * NB_vnni;
-            // GGML_AMX_SPLITK = target work items per thread (default 4); 0 = split only when items < threads; -1 = never
+            // GGML_AMX_SPLITK = target work items per thread; 0 (default) = split only when items < threads (4 was slower); -1 = never
             // (GGML_CPU_AB=nosplitk switches to -1 on alternate graphs)
-            static const int items_per_thread = getenv("GGML_AMX_SPLITK") ? atoi(getenv("GGML_AMX_SPLITK")) : 4;
+            static const int items_per_thread = getenv("GGML_AMX_SPLITK") ? atoi(getenv("GGML_AMX_SPLITK")) : 0;
             const int target = std::max(1, items_per_thread) * params->nth;
             if (items_per_thread < 0 || ggml_cpu_ab_pick("nosplitk", 0)) {
                 // no split
@@ -3025,7 +3025,7 @@ static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor 
 // gate + up) as one bf16 matmul: A converted once, the strips of all weights numbered together and the
 // (strip, 32-row block) items shared out evenly, row blocks outermost. GGML_AMX_BF16_SIB=0 disables (A/B: bf16sib)
 static bool amx_mm_bf16_multi_ok(struct ggml_tensor * const * dsts, int nw) {
-    static const int bf16_env = getenv("GGML_AMX_BF16") ? atoi(getenv("GGML_AMX_BF16")) : 0;
+    static const int bf16_env = getenv("GGML_AMX_BF16") ? atoi(getenv("GGML_AMX_BF16")) : 1;
     static const int sib_env  = getenv("GGML_AMX_BF16_SIB") ? atoi(getenv("GGML_AMX_BF16_SIB")) : 1;
     if (!bf16_env || !ggml_cpu_ab_pick("bf16sib", sib_env) || nw < 2 || nw > 4) return false;
     const struct ggml_tensor * x = dsts[0]->src[1];
