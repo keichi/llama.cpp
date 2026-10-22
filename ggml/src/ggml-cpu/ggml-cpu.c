@@ -3480,7 +3480,7 @@ static double ggml_cpu_ab_median(int st) {
     const int n = (int) MIN(ggml_cpu_ab_n[st], GGML_CPU_AB_MAXN);
     if (n == 0) return 0;
     qsort(ggml_cpu_ab_v[st], n, sizeof(float), ggml_cpu_ab_cmpf);
-    return n % 2 ? ggml_cpu_ab_v[st][n / 2] : 0.5 * (ggml_cpu_ab_v[st][n / 2 - 1] + ggml_cpu_ab_v[st][n / 2]);
+    return n % 2 ? (double) ggml_cpu_ab_v[st][n / 2] : 0.5 * ((double) ggml_cpu_ab_v[st][n / 2 - 1] + (double) ggml_cpu_ab_v[st][n / 2]);
 }
 int ggml_cpu_ab_pick(const char * feature, int dflt) {
     return ggml_cpu_ab_feat && strcmp(feature, ggml_cpu_ab_feat) == 0 ? ggml_cpu_ab_state : dflt;
