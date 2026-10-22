@@ -1566,7 +1566,9 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
 // thread-summed time of the direct I/O preads and copies (LLAMA_LOAD_TIME)
 static std::atomic<int64_t> llama_dio_t_read{0}, llama_dio_t_copy{0}, llama_dio_bytes{0};
 
-static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off, int nth) {
+// padded: dst has at least the read alignment of writable room before and after it, and dst - off is a multiple of
+// the alignment, so direct I/O can read the aligned pieces straight into it (no bounce buffer, no copy)
+static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off, int nth, bool padded = false) {
 #if !defined(_WIN32)
     if (nth > 1 && len >= (64u << 20)) {
         const int fd = file->file_id();
@@ -1587,6 +1589,38 @@ static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off,
             }
         } else {
             const size_t A = std::max<size_t>(4096, file->read_alignment()), P = 64u << 20, fsize = file->size();
+            const size_t fend = (fsize + A - 1) & ~(A - 1);
+            if (padded && ((uintptr_t) dst - off) % A == 0) {
+                // aligned pieces [a0 + k P, a0 + (k + 1) P) read in place; the first and last stick out into the padding
+                const size_t a0 = off & ~(A - 1), a1 = std::min(fend, (off + len + A - 1) & ~(A - 1));
+                const size_t npieces = (a1 - a0 + P - 1) / P;
+                for (int t = 0; t < nth; t++) {
+                    threads.emplace_back([&, t] {
+                        for (size_t i = t; i < npieces; i += nth) {
+                            const size_t as = a0 + i * P, ae = std::min(a1, as + P);
+                            uint8_t * d = (uint8_t *) dst - (off - as);
+                            size_t got = 0;
+                            const int64_t t0 = ggml_time_us();
+                            while (as + got < ae) {
+                                const ssize_t r = pread(fd, d + got, ae - as - got, (off_t) (as + got));
+                                if (r < 0 && errno == EINTR) continue;
+                                if (r < 0) { err[t] = errno; return; }
+                                if (r == 0) break;  // end of file inside the last aligned block
+                                got += (size_t) r;
+                            }
+                            if (as + got < std::min(ae, off + len)) { err[t] = -1; return; }
+                            llama_dio_t_read += ggml_time_us() - t0; llama_dio_bytes += got;
+                        }
+                    });
+                }
+                for (auto & th : threads) th.join();
+                for (int t = 0; t < nth; t++) {
+                    if (err[t]) throw std::runtime_error(format("pread error: %s", err[t] > 0 ? strerror(err[t]) : "unexpected end of file"));
+                }
+                return;
+            }
+            // LLAMA_LOAD_POPULATE=1: fault the destination pages in (MADV_POPULATE_WRITE) before copying into them
+            static const bool populate = getenv("LLAMA_LOAD_POPULATE") && atoi(getenv("LLAMA_LOAD_POPULATE")) != 0;
             static std::vector<std::unique_ptr<uint8_t, decltype(&free)>> bufs;
             static size_t buf_size = 0;
             const size_t need = P + 2 * A;
@@ -1605,7 +1639,7 @@ static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off,
                     uint8_t * buf = bufs[t].get();
                     for (size_t i = t; i < npieces; i += nth) {
                         const size_t ps = off + i * P, pe = std::min(off + len, ps + P);
-                        const size_t as = ps & ~(A - 1), ae = std::min((pe + A - 1) & ~(A - 1), (fsize + A - 1) & ~(A - 1));
+                        const size_t as = ps & ~(A - 1), ae = std::min((pe + A - 1) & ~(A - 1), fend);
                         size_t got = 0;
                         const int64_t t0 = ggml_time_us();
                         while (as + got < ae) {
@@ -1617,6 +1651,12 @@ static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off,
                         }
                         if (as + got < pe) { err[t] = -1; return; }
                         const int64_t t1 = ggml_time_us();
+#if defined(__linux__)
+                        if (populate) {
+                            const uintptr_t pg = 4096, b = ((uintptr_t) dst + (ps - off)) & ~(pg - 1), e = ((uintptr_t) dst + (pe - off) + pg - 1) & ~(pg - 1);
+                            madvise((void *) b, e - b, 23 /* MADV_POPULATE_WRITE */);
+                        }
+#endif
                         memcpy((uint8_t *) dst + (ps - off), buf + (ps - as), pe - ps);
                         llama_dio_t_read += t1 - t0; llama_dio_t_copy += ggml_time_us() - t1; llama_dio_bytes += got;
                     }
@@ -1758,6 +1798,10 @@ bool llama_model_loader::load_all_data(
     static const bool load_time    = getenv("LLAMA_LOAD_TIME") && atoi(getenv("LLAMA_LOAD_TIME")) != 0;
     int64_t t_alloc = 0, t_read = 0, t_set = 0;
     std::vector<no_init<uint8_t>> staging;
+    // direct I/O: staging aligned to the read alignment with that much padding on both sides, the tensor placed at
+    // the same offset modulo the alignment as in the file, so it is read in place
+    std::unique_ptr<uint8_t, decltype(&free)> astaging(nullptr, &free);
+    size_t astaging_size = 0;
 
     std::vector<ggml_tensor *> tensors;
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
@@ -1906,8 +1950,20 @@ bool llama_model_loader::load_all_data(
                         read_buf.resize(n_size);
                     }
                     uint8_t * dst = reuse_buf ? (uint8_t *) staging.data() : (uint8_t *) read_buf.data();
+                    bool padded = false;
+                    if (file->has_direct_io() && reuse_buf && load_threads > 1) {
+                        const size_t A = std::max<size_t>(4096, file->read_alignment()), need = n_size + 3 * A;
+                        if (astaging_size < need) {
+                            void * p = nullptr;
+                            if (posix_memalign(&p, A, need) != 0) throw std::runtime_error("posix_memalign failed");
+                            astaging.reset((uint8_t *) p);
+                            astaging_size = need;
+                        }
+                        dst = astaging.get() + A + weight->offs % A;
+                        padded = true;
+                    }
                     const int64_t t1 = ggml_time_us();
-                    llama_read_at(file.get(), dst, n_size, weight->offs, load_threads);
+                    llama_read_at(file.get(), dst, n_size, weight->offs, load_threads, padded);
                     const int64_t t2 = ggml_time_us();
                     ggml_backend_tensor_set(cur, dst, 0, n_size);
                     const int64_t t3 = ggml_time_us();
