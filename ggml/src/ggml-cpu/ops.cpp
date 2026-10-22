@@ -21,7 +21,6 @@ static inline bool ggml_cpu_rowblk(int64_t n, int ith, int nth, int64_t * r0, in
 }
 
 #include <algorithm>
-#include <atomic>
 #include <cfloat>
 #include <cmath>
 
