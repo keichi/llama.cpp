@@ -1556,25 +1556,65 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
-// read len bytes at file offset off with nth threads (pread on disjoint ranges); falls back to the file's own read
-// when there is one thread, direct I/O or no pread. LLAMA_LOAD_THREADS = number of threads (default 1)
+// read len bytes at file offset off with nth threads; falls back to the file's own read with one thread.
+// - buffered I/O: pread on disjoint ranges. From the Lustre page cache this was no faster (~2 GB/s per file with any
+//   thread or stripe count, scripts/readbench.c): the client's page cache path is the limit.
+// - direct I/O: 64 MiB pieces round-robin over the threads; each thread reads its piece widened to the alignment into
+//   its own aligned buffer (kept across calls) and copies the wanted part out. O_DIRECT bypasses the page cache, so
+//   reads scale with threads and stripes (16 threads, stripe count 16: 23 GB/s vs 3.3 GB/s with one thread, one stripe)
 static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off, int nth) {
 #if !defined(_WIN32)
-    if (nth > 1 && !file->has_direct_io() && len >= (64u << 20)) {
+    if (nth > 1 && len >= (64u << 20)) {
         const int fd = file->file_id();
-        const size_t chunk = (len + nth - 1) / nth;
-        std::vector<std::thread> threads;
         std::vector<int> err(nth, 0);
-        for (int t = 0; t < nth; t++) {
-            threads.emplace_back([&, t] {
-                size_t b = std::min(len, (size_t) t * chunk), e = std::min(len, b + chunk);
-                while (b < e) {
-                    const ssize_t r = pread(fd, (char *) dst + b, e - b, (off_t) (off + b));
-                    if (r < 0 && errno == EINTR) continue;
-                    if (r <= 0) { err[t] = r < 0 ? errno : -1; return; }
-                    b += (size_t) r;
+        std::vector<std::thread> threads;
+        if (!file->has_direct_io()) {
+            const size_t chunk = (len + nth - 1) / nth;
+            for (int t = 0; t < nth; t++) {
+                threads.emplace_back([&, t] {
+                    size_t b = std::min(len, (size_t) t * chunk), e = std::min(len, b + chunk);
+                    while (b < e) {
+                        const ssize_t r = pread(fd, (char *) dst + b, e - b, (off_t) (off + b));
+                        if (r < 0 && errno == EINTR) continue;
+                        if (r <= 0) { err[t] = r < 0 ? errno : -1; return; }
+                        b += (size_t) r;
+                    }
+                });
+            }
+        } else {
+            const size_t A = std::max<size_t>(4096, file->read_alignment()), P = 64u << 20, fsize = file->size();
+            static std::vector<std::unique_ptr<uint8_t, decltype(&free)>> bufs;
+            static size_t buf_size = 0;
+            const size_t need = P + 2 * A;
+            if ((int) bufs.size() < nth || buf_size < need) {
+                bufs.clear();
+                for (int t = 0; t < nth; t++) {
+                    void * p = nullptr;
+                    if (posix_memalign(&p, A, need) != 0) throw std::runtime_error("posix_memalign failed");
+                    bufs.emplace_back((uint8_t *) p, &free);
                 }
-            });
+                buf_size = need;
+            }
+            const size_t npieces = (len + P - 1) / P;
+            for (int t = 0; t < nth; t++) {
+                threads.emplace_back([&, t] {
+                    uint8_t * buf = bufs[t].get();
+                    for (size_t i = t; i < npieces; i += nth) {
+                        const size_t ps = off + i * P, pe = std::min(off + len, ps + P);
+                        const size_t as = ps & ~(A - 1), ae = std::min((pe + A - 1) & ~(A - 1), (fsize + A - 1) & ~(A - 1));
+                        size_t got = 0;
+                        while (as + got < ae) {
+                            const ssize_t r = pread(fd, buf + got, ae - as - got, (off_t) (as + got));
+                            if (r < 0 && errno == EINTR) continue;
+                            if (r < 0) { err[t] = errno; return; }
+                            if (r == 0) break;  // end of file inside the last aligned block
+                            got += (size_t) r;
+                        }
+                        if (as + got < pe) { err[t] = -1; return; }
+                        memcpy((uint8_t *) dst + (ps - off), buf + (ps - as), pe - ps);
+                    }
+                });
+            }
         }
         for (auto & th : threads) th.join();
         for (int t = 0; t < nth; t++) {
@@ -1705,7 +1745,8 @@ bool llama_model_loader::load_all_data(
     // faster, ~3 GB/s either way); LLAMA_LOAD_REUSE_BUF (default 1): one staging buffer for all staged tensors (sized
     // by the first, i.e. biggest one) instead of a fresh allocation per tensor, whose pages the kernel zeroes every
     // time (Q8_0 qwen4exp: 68 -> 0.5 s); LLAMA_LOAD_TIME=1: print the time of staging allocation, reads and tensor_set
-    static const int  load_threads = getenv("LLAMA_LOAD_THREADS") ? std::max(1, atoi(getenv("LLAMA_LOAD_THREADS"))) : 1;
+    // (direct I/O: default 16 threads)
+    static const int  load_threads = getenv("LLAMA_LOAD_THREADS") ? std::max(1, atoi(getenv("LLAMA_LOAD_THREADS"))) : (use_direct_io ? 16 : 1);
     static const bool reuse_buf    = !getenv("LLAMA_LOAD_REUSE_BUF") || atoi(getenv("LLAMA_LOAD_REUSE_BUF")) != 0;
     static const bool load_time    = getenv("LLAMA_LOAD_TIME") && atoi(getenv("LLAMA_LOAD_TIME")) != 0;
     int64_t t_alloc = 0, t_read = 0, t_set = 0;
