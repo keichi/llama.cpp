@@ -3527,17 +3527,13 @@ static bool amx_mmid_rows(const ggml_compute_params * params, struct ggml_tensor
         const int row_size_A = KB * sizeof(vec_dot_type);
         const size_t packed_size = (size_t) N * get_row_size<type, blck_size>(K);
         const amx_mmid_layout L = amx_mmid_get_layout(dsts[0], row_size_A);
-        // work buffer from the shared ring (see amx_ring_get); GGML_AMX_MMID_RING=0 keeps offset 0 (A/B: mmidring)
-        static const int ring_env = getenv("GGML_AMX_MMID_RING") ? atoi(getenv("GGML_AMX_MMID_RING")) : 1;
-        const bool ring = ggml_cpu_ab_pick("mmidring", ring_env) != 0;
-        const size_t ring_off = ring ? amx_ring_get(params, L.total) : 0;
-        char    * wdata  = (char *) params->wdata + ring_off;
+        char    * wdata  = (char *) params->wdata;
         char    * qa     = wdata + L.qa;
         int32_t * counts = (int32_t *) (wdata + L.counts);
         int32_t * offs   = (int32_t *) (wdata + L.offs);
         int32_t * rows   = (int32_t *) (wdata + L.rows);
         int64_t * items  = (int64_t *) (wdata + L.items);
-        GGML_ASSERT(params->wsize >= ring_off + L.total);
+        GGML_ASSERT(params->wsize >= L.total);
         const int NB = N / 32;
         auto vnni_rows = [&](int m) { return m == 1 || (m <= 4 && TYPE == GGML_TYPE_Q8_0); };
 
@@ -3565,7 +3561,6 @@ static bool amx_mmid_rows(const ggml_compute_params * params, struct ggml_tensor
             }
         }
         ggml_barrier(params->threadpool);
-        if (ring) amx_ring_commit(params, ring_off, L.total);  // every thread has its wdata pointer
 
         parallel_for_ggml(params, R, [&](int begin, int end) {
             for (int r = begin; r < end; ++r) {
@@ -3580,16 +3575,11 @@ static bool amx_mmid_rows(const ggml_compute_params * params, struct ggml_tensor
             if (begin >= end) return;
             alignas(64) float cg[32 * 32], cu[32 * 32];
             int e = (int) (std::upper_bound(items, items + E + 1, (int64_t) begin) - items) - 1;
-            // column block outer, row block inner (GGML_AMX_MMID_NB_OUTER=1, default): a thread runs all row blocks of an
-            // expert with each weight block it loads, so a weight block is read once instead of once per row block
-            // owner (weights come from memory: ~26 MB per thread per layer at pp2048). A/B: mmidnb
-            static const int nbo_env = getenv("GGML_AMX_MMID_NB_OUTER") ? atoi(getenv("GGML_AMX_MMID_NB_OUTER")) : 1;
-            const bool nbo = ggml_cpu_ab_pick("mmidnb", nbo_env) != 0;
             for (int i = begin; i < end; ++i) {
                 while (items[e + 1] <= i) ++e;
                 const int mbe = div_up(counts[e], 32);
-                const int mb = nbo ? (int) (i - items[e]) % mbe : (int) (i - items[e]) / NB;
-                const int nb = nbo ? (int) (i - items[e]) / mbe : (int) (i - items[e]) % NB;
+                const int mb = (int) (i - items[e]) / NB;
+                const int nb = (int) (i - items[e]) % NB;
                 const int r0 = offs[e] + mb * 32, mr = std::min(32, offs[e + 1] - r0);
                 const char * A = qa + (size_t) r0 * row_size_A;
                 auto run = [&](int w, float * C) {
