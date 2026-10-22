@@ -25,6 +25,7 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/syscall.h>
 #endif
 
 static const size_t kiB = 1024;
@@ -1569,18 +1570,47 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
 //   its own aligned buffer (kept across calls) and copies the wanted part out. O_DIRECT bypasses the page cache, so
 //   reads scale with threads and stripes (16 threads, stripe count 16: 23 GB/s vs 3.3 GB/s with one thread, one stripe)
 #if defined(__linux__)
-// CPUs the process may run on, taken when the library is loaded: OpenMP (OMP_PROC_BIND) later binds the initial
-// thread - the one loading the model - to a single core at its first parallel region (the AMX weight conversion), and
-// threads created after that would inherit that one core
-static struct llama_load_cpus {
-    cpu_set_t set;
-    bool ok;
-    llama_load_cpus() { CPU_ZERO(&set); ok = sched_getaffinity(0, sizeof(set), &set) == 0; }
-} llama_load_cpus_at_start;
+// CPUs for the reader threads. With OMP_PROC_BIND set, libgomp binds the initial thread - the one loading the model -
+// to a single core when it is loaded (before this library), and threads created by that thread inherit the one core:
+// all readers then shared it. Instead use the CPUs of the NUMA nodes of the memory policy (numactl -m), or all CPUs.
+static bool llama_load_cpuset(cpu_set_t * set) {
+    CPU_ZERO(set);
+    unsigned long nodes[16] = {0};
+    int mode = 0;
+    bool any = false;
+    if (syscall(SYS_get_mempolicy, &mode, nodes, 16 * 8 * sizeof(unsigned long), nullptr, 0) == 0 && mode != 0) {
+        for (int n = 0; n < 16 * 8 * (int) sizeof(unsigned long); n++) {
+            if (!(nodes[n / (8 * sizeof(unsigned long))] >> (n % (8 * sizeof(unsigned long))) & 1)) continue;
+            FILE * f = fopen(format("/sys/devices/system/node/node%d/cpulist", n).c_str(), "r");
+            if (!f) continue;
+            int a, b;
+            char sep;
+            while (fscanf(f, "%d", &a) == 1) {
+                b = a;
+                if (fscanf(f, "%c", &sep) == 1 && sep == '-') { if (fscanf(f, "%d", &b) != 1) break; if (fscanf(f, "%c", &sep) != 1) sep = 0; }
+                for (int c = a; c <= b && c < CPU_SETSIZE; c++) { CPU_SET(c, set); any = true; }
+                if (sep != ',') break;
+            }
+            fclose(f);
+        }
+    }
+    if (!any) {
+        const long n = sysconf(_SC_NPROCESSORS_ONLN);
+        for (long c = 0; c < n && c < CPU_SETSIZE; c++) CPU_SET(c, set);
+        any = n > 0;
+    }
+    return any;
+}
+
+static const cpu_set_t * llama_load_cpus() {
+    static cpu_set_t set;
+    static const bool ok = llama_load_cpuset(&set);
+    return ok ? &set : nullptr;
+}
 
 static void llama_load_thread_unbind() {
-    if (llama_load_cpus_at_start.ok) {
-        pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &llama_load_cpus_at_start.set);
+    if (const cpu_set_t * set = llama_load_cpus()) {
+        pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), set);
     }
 }
 
@@ -2013,10 +2043,10 @@ bool llama_model_loader::load_all_data(
     }
 
     if (load_time) {
-        LLAMA_LOG_INFO("%s: staging alloc %.1f s, read %.1f s, tensor_set %.1f s (threads %d, reuse %d; loading thread on %d CPUs, process %d)\n", __func__,
+        LLAMA_LOG_INFO("%s: staging alloc %.1f s, read %.1f s, tensor_set %.1f s (threads %d, reuse %d; loading thread on %d CPUs, readers on %d)\n", __func__,
             t_alloc / 1e6, t_read / 1e6, t_set / 1e6, load_threads, (int) reuse_buf, llama_load_cpus_now(),
 #if defined(__linux__)
-            llama_load_cpus_at_start.ok ? CPU_COUNT(&llama_load_cpus_at_start.set) : -1);
+            llama_load_cpus() ? CPU_COUNT(llama_load_cpus()) : -1);
 #else
             -1);
 #endif
