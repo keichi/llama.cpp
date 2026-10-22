@@ -3764,6 +3764,7 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
 // of a bf16 checkpoint; bf16 indexer weights), so their lo part, a third product, left KLD unchanged (0.032343) and
 // cost 984 vs 694 us; one product (A hi only) raised KLD to 0.0371. The weights are converted to bf16 tiles by all
 // threads on the first call and kept per tensor; A goes in the work-buffer ring. GGML_CPU_F32_AMX=0 disables
+// K and N that are not multiples of 32 (vision encoder FFN of 4304) are zero-padded in the A and weight tiles.
 // (A/B: f32amx)
 static bool amx_mm_f32_ok(const struct ggml_tensor * dst) {
     const struct ggml_tensor * a = dst->src[0], * b = dst->src[1];
@@ -3772,13 +3773,14 @@ static bool amx_mm_f32_ok(const struct ggml_tensor * dst) {
     // f32 weights (router), or bf16 weights (qwen4exp indexer q / k projections)
     const bool wbf16 = a->type == GGML_TYPE_BF16 && a->nb[0] == 2;
     return (a->type == GGML_TYPE_F32 || wbf16) && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 && a->ne[0] % 32 == 0 && a->ne[1] % 32 == 0 &&
-        b->ne[1] >= 32 && (a->nb[0] == 4 || wbf16) && b->nb[0] == 4 && dst->nb[0] == 4;
+        a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 && b->ne[1] >= 32 &&
+        // K / N tails only for bf16 weights, so that no f32 weight of the text model changes path
+        ((a->ne[0] % 32 == 0 && a->ne[1] % 32 == 0) || wbf16) && (a->nb[0] == 4 || wbf16) && b->nb[0] == 4 && dst->nb[0] == 4;
 }
 
 extern "C" size_t ggml_cpu_amx_mm_f32_wsize(const struct ggml_tensor * dst) {
     if (!amx_mm_f32_ok(dst)) return 0;
-    const int64_t K = dst->src[0]->ne[0], Mp = GGML_PAD(dst->src[1]->ne[1], 32);
+    const int64_t K = GGML_PAD(dst->src[0]->ne[0], 32), Mp = GGML_PAD(dst->src[1]->ne[1], 32);
     return 3 * GGML_PAD((size_t) 2 * Mp * K * sizeof(ggml_bf16_t), 4096);
 }
 
@@ -3793,7 +3795,9 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
     if (!amx_mm_f32_ok(dst) || !ggml_cpu_ab_pick("f32amx", 1)) return 0;
     if (params->wsize < ggml_cpu_amx_mm_f32_wsize(dst)) return 0;
     const struct ggml_tensor * W = dst->src[0], * X = dst->src[1];
-    const int64_t K = W->ne[0], N = W->ne[1], M = X->ne[1], Mp = GGML_PAD(M, 32), KB = K / 32, NBc = N / 32, MB = Mp / 32;
+    // K: padded row length of the A and weight tiles, K0: the tensors' own
+    const int64_t K0 = W->ne[0], K = GGML_PAD(K0, 32), N = W->ne[1], M = X->ne[1], Mp = GGML_PAD(M, 32);
+    const int64_t KB = K / 32, NBc = (N + 31) / 32, MB = Mp / 32;
     const size_t strip = (size_t) 2 * KB * 512;  // per strip: [2 tiles][KB][512]
     const __m512i col_idx = _mm512_set_epi32(15 * 16, 14 * 16, 13 * 16, 12 * 16, 11 * 16, 10 * 16, 9 * 16, 8 * 16,
                                              7 * 16, 6 * 16, 5 * 16, 4 * 16, 3 * 16, 2 * 16, 16, 0);
@@ -3828,13 +3832,18 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
         for (int i = ib; i < ie; ++i) {
             const int64_t cb = i / (2 * KB), t = (i / KB) % 2, kb = i % KB;
             int32_t * th = (int32_t *) (B + cb * strip + (t * KB + kb) * 512);
+            const int64_t nk = K0 - kb * 32;  // valid k in this block
+            const __mmask32 km = nk >= 32 ? (__mmask32) 0xFFFFFFFF : (__mmask32) ((1u << nk) - 1);
             for (int j = 0; j < 16; ++j) {
-                __m512i w;
-                if (W->type == GGML_TYPE_BF16) {
-                    w = _mm512_loadu_si512((const char *) W->data + (cb * 32 + t * 16 + j) * W->nb[1] + kb * 64);
+                __m512i w = _mm512_setzero_si512();
+                const int64_t n = cb * 32 + t * 16 + j;
+                if (n >= N) {
+                } else if (W->type == GGML_TYPE_BF16) {
+                    w = _mm512_maskz_loadu_epi16(km, (const char *) W->data + n * W->nb[1] + kb * 64);
                 } else {
-                    const float * wr = (const float *) ((const char *) W->data + (cb * 32 + t * 16 + j) * W->nb[1]) + kb * 32;
-                    w = (__m512i) _mm512_cvtne2ps_pbh(_mm512_loadu_ps(wr + 16), _mm512_loadu_ps(wr));
+                    const float * wr = (const float *) ((const char *) W->data + n * W->nb[1]) + kb * 32;
+                    w = (__m512i) _mm512_cvtne2ps_pbh(_mm512_maskz_loadu_ps((__mmask16) (km >> 16), wr + 16),
+                                                      _mm512_maskz_loadu_ps((__mmask16) km, wr));
                 }
                 _mm512_i32scatter_epi32(th + j, col_idx, w, 4);
             }
@@ -3846,7 +3855,10 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
         if (i >= M) { memset(ah, 0, K * 2); memset(al, 0, K * 2); continue; }
         const float * x = (const float *) ((const char *) X->data + i * X->nb[1]);
         for (int64_t k = 0; k < K; k += 32) {
-            const __m512 lo = _mm512_loadu_ps(x + k), hi = _mm512_loadu_ps(x + k + 16);
+            const int64_t nk = K0 - k;
+            const __mmask16 m0 = nk >= 16 ? 0xFFFF : (__mmask16) ((1u << nk) - 1);
+            const __mmask16 m1 = nk >= 32 ? 0xFFFF : nk <= 16 ? 0 : (__mmask16) ((1u << (nk - 16)) - 1);
+            const __m512 lo = _mm512_maskz_loadu_ps(m0, x + k), hi = _mm512_maskz_loadu_ps(m1, x + k + 16);
             const __m512i w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
             _mm512_storeu_si512((__m512i *) (ah + k), w);
             _mm512_storeu_si512((__m512i *) (al + k), (__m512i) _mm512_cvtne2ps_pbh(
@@ -3876,7 +3888,15 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
             _tile_loadd(3, al0 + (size_t) (r + 16) * K + kb * 32, K * 2);
             _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
         }
-        amx_store_c32((float *) dst->data + (size_t) r * ldc + cb * 32, ldc, (int) (M - r));
+        if (cb * 32 + 32 <= N) {
+            amx_store_c32((float *) dst->data + (size_t) r * ldc + cb * 32, ldc, (int) (M - r));
+            continue;
+        }
+        alignas(64) float ctmp[32 * 32];  // last strip of an N that is not a multiple of 32
+        amx_store_c32(ctmp, 32, 32);
+        for (int64_t rr = 0; rr < std::min<int64_t>(32, M - r); ++rr) {
+            memcpy((float *) dst->data + (size_t) (r + rr) * ldc + cb * 32, ctmp + rr * 32, (N - cb * 32) * sizeof(float));
+        }
     }
     return 1;
 }
