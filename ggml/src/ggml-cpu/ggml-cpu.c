@@ -3323,42 +3323,6 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
-    if (node->op == GGML_OP_ADD) {
-        // chain of same-shape f32 ADDs accumulating into one tensor (MoE expert sum): one pass, one barrier
-        enum ggml_op ops[16] = { GGML_OP_ADD };
-        int n = 1;
-        while (n < 16) {
-            ops[n] = GGML_OP_ADD;
-            if (!ggml_can_fuse(cgraph, node_n, ops, n + 1) || cgraph->nodes[node_n + n]->src[0] != cgraph->nodes[node_n + n - 1]) break;
-            n++;
-        }
-        if (n >= 2) {
-            const struct ggml_tensor * s[17];
-            int ns = 0;
-            s[ns++] = node->src[0];
-            s[ns++] = node->src[1];
-            for (int k = 1; k < n; k++) s[ns++] = cgraph->nodes[node_n + k]->src[1];
-            bool ok = node->type == GGML_TYPE_F32 && node->nb[0] == sizeof(float);
-            for (int k = 0; k < ns && ok; k++) ok = s[k]->type == GGML_TYPE_F32 && s[k]->nb[0] == sizeof(float) && ggml_are_same_shape(s[k], node);
-            if (ok) {
-                struct ggml_tensor * dst = cgraph->nodes[node_n + n - 1];
-                enum { BLK = 64 };
-                const int64_t ne0 = dst->ne[0], nr = ggml_nrows(dst), nb = (ne0 + BLK - 1) / BLK;
-                for (int64_t it = params->ith; it < nr * nb; it += params->nth) {
-                    const int64_t ir = it / nb, j0 = (it % nb) * BLK, j1 = MIN(j0 + BLK, ne0);
-                    const int64_t i1 = ir % dst->ne[1], i2 = (ir / dst->ne[1]) % dst->ne[2], i3 = ir / (dst->ne[1] * dst->ne[2]);
-                    float acc[BLK] = { 0 };  // dst may alias a source: accumulate first, store last
-                    for (int k = 0; k < ns; k++) {
-                        const float * x = (const float *) ((const char *) s[k]->data + i1*s[k]->nb[1] + i2*s[k]->nb[2] + i3*s[k]->nb[3]);
-                        for (int64_t j = j0; j < j1; j++) acc[j - j0] += x[j];
-                    }
-                    float * y = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
-                    for (int64_t j = j0; j < j1; j++) y[j] = acc[j - j0];
-                }
-                return n - 1;
-            }
-        }
-    }
 
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
