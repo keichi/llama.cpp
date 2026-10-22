@@ -1719,9 +1719,12 @@ void ggml_compute_forward_count_equal(
 
 // ggml_compute_forward_repeat
 
-static void ggml_compute_forward_repeat_f32(
+// dst rows in contiguous blocks over all threads, each row = nr0 copies of a src row (upstream ran on thread 0 only:
+// qwen4exp prefill repeats MB-sized tensors, e.g. QSA masks [4099, 2048] f16, 0.65 ms per call)
+static void ggml_compute_forward_repeat_rows(
         const ggml_compute_params * params,
-        ggml_tensor * dst) {
+        ggml_tensor * dst,
+        size_t elem) {
 
     const ggml_tensor * src0 = dst->src[0];
 
@@ -1729,111 +1732,35 @@ static void ggml_compute_forward_repeat_f32(
 
     GGML_TENSOR_UNARY_OP_LOCALS
 
+    // TODO: support for transposed / permuted tensors
+    GGML_ASSERT(nb0  == elem);
+    GGML_ASSERT(nb00 == elem);
+
     // guaranteed to be an integer due to the check in ggml_can_repeat
     const int nr0 = (int)(ne0/ne00);
-    const int nr1 = (int)(ne1/ne01);
-    const int nr2 = (int)(ne2/ne02);
-    const int nr3 = (int)(ne3/ne03);
-
-    // TODO: support for transposed / permuted tensors
-    GGML_ASSERT(nb0  == sizeof(float));
-    GGML_ASSERT(nb00 == sizeof(float));
-
-    // dst rows shared out over all threads (was thread 0 only: qwen4exp prefill repeats MB-sized tensors)
-    {
-        const int64_t nrows = ne1 * ne2 * ne3;
-        const int64_t dr = (nrows + params->nth - 1) / params->nth;
-        const int64_t r0 = dr * params->ith, r1 = MIN(r0 + dr, nrows);
-        for (int64_t r = r0; r < r1; ++r) {
-            const int64_t i1 = r % ne1, i2 = (r / ne1) % ne2, i3 = r / (ne1 * ne2);
-            const float * x = (const float *) ((const char *) src0->data + (i1 % ne01)*nb01 + (i2 % ne02)*nb02 + (i3 % ne03)*nb03);
-            float * y = (float *) ((char *) dst->data + i1*nb1 + i2*nb2 + i3*nb3);
-            for (int i0 = 0; i0 < nr0; i0++) {
-                ggml_vec_cpy_f32(ne00, y + i0*ne00, x);
-            }
-        }
-        return;
-    }
-
-    // TODO: maybe this is not optimal?
-    for                         (int i3 = 0; i3 < nr3;  i3++) {
-        for                     (int k3 = 0; k3 < ne03; k3++) {
-            for                 (int i2 = 0; i2 < nr2;  i2++) {
-                for             (int k2 = 0; k2 < ne02; k2++) {
-                    for         (int i1 = 0; i1 < nr1;  i1++) {
-                        for     (int k1 = 0; k1 < ne01; k1++) {
-                            for (int i0 = 0; i0 < nr0;  i0++) {
-                                ggml_vec_cpy_f32(ne00,
-                                        (float *) ((char *)  dst->data + (i3*ne03 + k3)*nb3  + (i2*ne02 + k2)*nb2  + (i1*ne01 + k1)*nb1  + (i0*ne00)*nb0),
-                                        (float *) ((char *) src0->data + (          k3)*nb03 + (          k2)*nb02 + (          k1)*nb01));
-                            }
-                        }
-                    }
-                }
-            }
+    const int64_t nrows = ne1 * ne2 * ne3;
+    const int64_t dr = (nrows + params->nth - 1) / params->nth;
+    const int64_t r0 = MIN(nrows, dr * params->ith), r1 = MIN(r0 + dr, nrows);
+    for (int64_t r = r0; r < r1; ++r) {
+        const int64_t i1 = r % ne1, i2 = (r / ne1) % ne2, i3 = r / (ne1 * ne2);
+        const char * x = (const char *) src0->data + (i1 % ne01)*nb01 + (i2 % ne02)*nb02 + (i3 % ne03)*nb03;
+        char * y = (char *) dst->data + i1*nb1 + i2*nb2 + i3*nb3;
+        for (int i0 = 0; i0 < nr0; i0++) {
+            memcpy(y + i0*ne00*elem, x, ne00*elem);
         }
     }
+}
+
+static void ggml_compute_forward_repeat_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    ggml_compute_forward_repeat_rows(params, dst, sizeof(float));
 }
 
 static void ggml_compute_forward_repeat_f16(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
-
-    const ggml_tensor * src0 = dst->src[0];
-
-    GGML_ASSERT(ggml_can_repeat(src0, dst));
-
-    GGML_TENSOR_UNARY_OP_LOCALS
-
-    // TODO: support for transposed / permuted tensors
-    GGML_ASSERT(nb0  == sizeof(ggml_fp16_t));
-    GGML_ASSERT(nb00 == sizeof(ggml_fp16_t));
-
-    // dst rows in contiguous blocks over all threads (was thread 0 only, element by element: qwen4exp QSA masks
-    // [4099, 2048] f16, 0.65 ms per call)
-    {
-        const int64_t nrows = ne1 * ne2 * ne3;
-        const int64_t dr = (nrows + params->nth - 1) / params->nth;
-        const int64_t r0 = MIN(nrows, dr * params->ith), r1 = MIN(r0 + dr, nrows);
-        const int nrep = (int)(ne0/ne00);
-        for (int64_t r = r0; r < r1; ++r) {
-            const int64_t i1 = r % ne1, i2 = (r / ne1) % ne2, i3 = r / (ne1 * ne2);
-            const ggml_fp16_t * x = (const ggml_fp16_t *) ((const char *) src0->data + (i1 % ne01)*nb01 + (i2 % ne02)*nb02 + (i3 % ne03)*nb03);
-            ggml_fp16_t * y = (ggml_fp16_t *) ((char *) dst->data + i1*nb1 + i2*nb2 + i3*nb3);
-            for (int i0 = 0; i0 < nrep; i0++) {
-                memcpy(y + i0*ne00, x, ne00*sizeof(ggml_fp16_t));
-            }
-        }
-        return;
-    }
-
-    // guaranteed to be an integer due to the check in ggml_can_repeat
-    const int nr0 = (int)(ne0/ne00);
-    const int nr1 = (int)(ne1/ne01);
-    const int nr2 = (int)(ne2/ne02);
-    const int nr3 = (int)(ne3/ne03);
-
-    // TODO: maybe this is not optimal?
-    for                         (int i3 = 0; i3 < nr3;  i3++) {
-        for                     (int k3 = 0; k3 < ne03; k3++) {
-            for                 (int i2 = 0; i2 < nr2;  i2++) {
-                for             (int k2 = 0; k2 < ne02; k2++) {
-                    for         (int i1 = 0; i1 < nr1;  i1++) {
-                        for     (int k1 = 0; k1 < ne01; k1++) {
-                            for (int i0 = 0; i0 < nr0;  i0++) {
-                                ggml_fp16_t * y = (ggml_fp16_t *) ((char *)  dst->data + (i3*ne03 + k3)*nb3  + (i2*ne02 + k2)*nb2  + (i1*ne01 + k1)*nb1  + (i0*ne00)*nb0);
-                                ggml_fp16_t * x = (ggml_fp16_t *) ((char *) src0->data + (          k3)*nb03 + (          k2)*nb02 + (          k1)*nb01);
-                                // ggml_vec_cpy_f16(ne00, y, x)
-                                for (int i = 0; i < ne00; ++i) {
-                                    y[i]  = x[i];
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    ggml_compute_forward_repeat_rows(params, dst, sizeof(ggml_fp16_t));
 }
 
 void ggml_compute_forward_repeat(
@@ -11549,13 +11476,16 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 // snapshots) run the recurrence. f32 throughout. GGML_CPU_GDN_CHUNK=0 disables (A/B: gdnchunk)
 static constexpr int GDN_C = 64;
 
+// phase 2 scratch per thread: S block [D][16], then W, Q and D rows [C][16] each
+static size_t ggml_cpu_gdn_chunk_per_thread(int64_t S_v) { return (size_t) S_v * 16 + (size_t) 3 * GDN_C * 16 + 64; }
+
 size_t ggml_cpu_gdn_chunk_wsize(const ggml_tensor * dst, int nth) {
     const ggml_tensor * v = dst->src[2];
     const int64_t S_v = v->ne[0], H = v->ne[1], T = v->ne[2], NS = v->ne[3];
     const int64_t nch = T / GDN_C;
     if (nch < 2 || S_v % 16 || S_v > 256 || dst->src[3]->ne[0] != 1) return 0;
     const size_t per_chunk = (size_t) 2 * GDN_C * GDN_C + 2 * GDN_C;
-    const size_t per_thread = (size_t) S_v * 16 + (size_t) 4 * GDN_C * 16 + 64;
+    const size_t per_thread = ggml_cpu_gdn_chunk_per_thread(S_v);
     return (NS * H * nch * per_chunk + (size_t) nth * per_thread) * sizeof(float) + 256;
 }
 
@@ -11579,11 +11509,11 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
     const size_t per_chunk = (size_t) 2 * C * C + 2 * C;  // L | M | gamma | exp(G_{C-1} - G_s)
     float * wbase = (float *) GGML_PAD((uintptr_t) params->wdata, 64);
     // GGML_CPU_GDN_OWNBUF=1 (default): phase 1 writes to a buffer of its own instead of the shared work buffer,
-    // whose lines the previous ops left in every core's cache (writing there first invalidates all those copies)
+    // whose lines the previous ops left in every core's cache (writing there first invalidates all those copies) (A/B: gdnownbuf)
     static const int ownbuf = getenv("GGML_CPU_GDN_OWNBUF") ? atoi(getenv("GGML_CPU_GDN_OWNBUF")) : 1;
     static std::vector<float> gdn_buf;
     static std::atomic<float *> gdn_ptr{nullptr};
-    if (ownbuf) {
+    if (ggml_cpu_ab_pick("gdnownbuf", ownbuf)) {
         const size_t need = ggml_cpu_gdn_chunk_wsize(dst, params->nth) / sizeof(float) + 64;
         if (params->ith == 0) {
             if (gdn_buf.size() < need) gdn_buf.resize(need);
@@ -11593,7 +11523,7 @@ static bool ggml_compute_forward_gated_delta_net_chunked(const ggml_compute_para
         wbase = gdn_ptr.load(std::memory_order_relaxed);
     }
     float * pthread = wbase + NS * H * nch * per_chunk;
-    const size_t per_thread = (size_t) D * 16 + (size_t) 4 * C * 16 + 64;
+    const size_t per_thread = ggml_cpu_gdn_chunk_per_thread(D);
     auto qrow = [&](int64_t sq, int64_t h, int64_t t) { return (const float *) ((const char *) src_q->data + (sq / rq3) * src_q->nb[3] + t * src_q->nb[2] + (h % neq1) * src_q->nb[1]); };
     auto krow = [&](int64_t sq, int64_t h, int64_t t) { return (const float *) ((const char *) src_k->data + (sq / rk3) * src_k->nb[3] + t * src_k->nb[2] + (h % nek1) * src_k->nb[1]); };
     auto vrow = [&](int64_t sq, int64_t h, int64_t t) { return (const float *) ((const char *) src_v->data + sq * src_v->nb[3] + t * src_v->nb[2] + h * src_v->nb[1]); };
