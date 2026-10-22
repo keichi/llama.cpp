@@ -3655,12 +3655,8 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
         auto block_n = [&](int m) { return vnni_rows(m) && N % *bn_v == 0 ? *bn_v : 32; };
         constexpr int BLOCK_M = TILE_M * 2;
 
-        // few rows (decode, MTP verify): barrier-free path, see amx_mmid_fast
-        static const bool fast_on = !getenv("GGML_AMX_MMID_FAST") || atoi(getenv("GGML_AMX_MMID_FAST")) != 0;
+        // (the barrier-free amx_mmid_fast for a lone MUL_MAT_ID - expert down - was within 0.1% of this path)
         struct ggml_tensor * dsts[1] = { dst };
-        if (ggml_cpu_ab_pick("mmid_fast", fast_on) && amx_mmid_fast(params, dsts, 1)) {
-            return;
-        }
         static const int rows_env = getenv("GGML_AMX_MMID_ROWS") ? atoi(getenv("GGML_AMX_MMID_ROWS")) : 1;
         if (ggml_cpu_ab_pick("mmid_rows", rows_env) && amx_mmid_rows(params, dsts, 1, nullptr)) {
             return;
