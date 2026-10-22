@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdint>
@@ -1562,6 +1563,9 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
 // - direct I/O: 64 MiB pieces round-robin over the threads; each thread reads its piece widened to the alignment into
 //   its own aligned buffer (kept across calls) and copies the wanted part out. O_DIRECT bypasses the page cache, so
 //   reads scale with threads and stripes (16 threads, stripe count 16: 23 GB/s vs 3.3 GB/s with one thread, one stripe)
+// thread-summed time of the direct I/O preads and copies (LLAMA_LOAD_TIME)
+static std::atomic<int64_t> llama_dio_t_read{0}, llama_dio_t_copy{0}, llama_dio_bytes{0};
+
 static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off, int nth) {
 #if !defined(_WIN32)
     if (nth > 1 && len >= (64u << 20)) {
@@ -1603,6 +1607,7 @@ static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off,
                         const size_t ps = off + i * P, pe = std::min(off + len, ps + P);
                         const size_t as = ps & ~(A - 1), ae = std::min((pe + A - 1) & ~(A - 1), (fsize + A - 1) & ~(A - 1));
                         size_t got = 0;
+                        const int64_t t0 = ggml_time_us();
                         while (as + got < ae) {
                             const ssize_t r = pread(fd, buf + got, ae - as - got, (off_t) (as + got));
                             if (r < 0 && errno == EINTR) continue;
@@ -1611,7 +1616,9 @@ static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off,
                             got += (size_t) r;
                         }
                         if (as + got < pe) { err[t] = -1; return; }
+                        const int64_t t1 = ggml_time_us();
                         memcpy((uint8_t *) dst + (ps - off), buf + (ps - as), pe - ps);
+                        llama_dio_t_read += t1 - t0; llama_dio_t_copy += ggml_time_us() - t1; llama_dio_bytes += got;
                     }
                 });
             }
@@ -1918,6 +1925,10 @@ bool llama_model_loader::load_all_data(
     if (load_time) {
         LLAMA_LOG_INFO("%s: staging alloc %.1f s, read %.1f s, tensor_set %.1f s (threads %d, reuse %d)\n", __func__,
             t_alloc / 1e6, t_read / 1e6, t_set / 1e6, load_threads, (int) reuse_buf);
+        if (llama_dio_bytes > 0) {
+            LLAMA_LOG_INFO("%s: direct I/O, summed over threads: pread %.1f s, copy %.1f s, %.1f GiB read\n", __func__,
+                llama_dio_t_read / 1e6, llama_dio_t_copy / 1e6, llama_dio_bytes / (double) (1ull << 30));
+        }
     }
 
     // free temporary resources used for async uploads
