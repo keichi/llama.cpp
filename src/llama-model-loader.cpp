@@ -19,7 +19,6 @@
 #include <unordered_set>
 
 #if !defined(_WIN32)
-#include <sys/mman.h>
 #include <unistd.h>
 #endif
 #if defined(__linux__)
@@ -1563,12 +1562,6 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
-// read len bytes at file offset off with nth threads; falls back to the file's own read with one thread.
-// - buffered I/O: pread on disjoint ranges. From the Lustre page cache this was no faster (~2 GB/s per file with any
-//   thread or stripe count, scripts/readbench.c): the client's page cache path is the limit.
-// - direct I/O: 64 MiB pieces round-robin over the threads; each thread reads its piece widened to the alignment into
-//   its own aligned buffer (kept across calls) and copies the wanted part out. O_DIRECT bypasses the page cache, so
-//   reads scale with threads and stripes (16 threads, stripe count 16: 23 GB/s vs 3.3 GB/s with one thread, one stripe)
 #if defined(__linux__)
 // CPUs for the reader threads. With OMP_PROC_BIND set, libgomp binds the initial thread - the one loading the model -
 // to a single core when it is loaded (before this library), and threads created by that thread inherit the one core:
@@ -1627,105 +1620,65 @@ static int llama_load_cpus_now() { return -1; }
 // thread-summed time of the direct I/O preads and copies (LLAMA_LOAD_TIME)
 static std::atomic<int64_t> llama_dio_t_read{0}, llama_dio_t_copy{0}, llama_dio_bytes{0};
 
-// padded: dst has at least the read alignment of writable room before and after it, and dst - off is a multiple of
-// the alignment, so direct I/O can read the aligned pieces straight into it (no bounce buffer, no copy)
+// read len bytes at file offset off. With direct I/O and nth > 1: 64 MiB pieces round-robin over nth threads (on the
+// memory policy's CPUs, see llama_load_cpus). O_DIRECT bypasses the page cache, whose client side limited buffered reads
+// from Lustre to ~2 GB/s per file with any thread or stripe count; direct reads scale with threads and stripes (16
+// threads, stripe count 16: 23 GB/s, scripts/readbench.c). Pieces are aligned to the read alignment:
+// - padded: dst has that much writable room before and after it and dst - off is a multiple of it, so the pieces are
+//   read in place
+// - otherwise each thread reads into its own aligned buffer (kept across calls) and copies the wanted part out
+// Anything else goes through the file's own read.
 static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off, int nth, bool padded = false) {
 #if !defined(_WIN32)
-    if (nth > 1 && len >= (64u << 20)) {
+    if (nth > 1 && len >= (64u << 20) && file->has_direct_io()) {
         const int fd = file->file_id();
+        const size_t A = std::max<size_t>(4096, file->read_alignment()), P = 64u << 20;
+        const size_t fend = (file->size() + A - 1) & ~(A - 1);
+        const bool in_place = padded && ((uintptr_t) dst - off) % A == 0;
+        static std::vector<std::unique_ptr<uint8_t, decltype(&free)>> bufs;
+        static size_t buf_size = 0;
+        if (!in_place && ((int) bufs.size() < nth || buf_size < P + 2 * A)) {
+            bufs.clear();
+            for (int t = 0; t < nth; t++) {
+                void * p = nullptr;
+                if (posix_memalign(&p, A, P + 2 * A) != 0) throw std::runtime_error("posix_memalign failed");
+                bufs.emplace_back((uint8_t *) p, &free);
+            }
+            buf_size = P + 2 * A;
+        }
+        // pieces: in place on the aligned grid from a0, else [off + i P, off + (i + 1) P) widened to the alignment
+        const size_t a0 = off & ~(A - 1), a1 = std::min(fend, (off + len + A - 1) & ~(A - 1));
+        const size_t npieces = in_place ? (a1 - a0 + P - 1) / P : (len + P - 1) / P;
         std::vector<int> err(nth, 0);
         std::vector<std::thread> threads;
-        if (!file->has_direct_io()) {
-            const size_t chunk = (len + nth - 1) / nth;
-            for (int t = 0; t < nth; t++) {
-                threads.emplace_back([&, t] {
-                    llama_load_thread_unbind();
-                    size_t b = std::min(len, (size_t) t * chunk), e = std::min(len, b + chunk);
-                    while (b < e) {
-                        const ssize_t r = pread(fd, (char *) dst + b, e - b, (off_t) (off + b));
+        for (int t = 0; t < nth; t++) {
+            threads.emplace_back([&, t] {
+                llama_load_thread_unbind();
+                for (size_t i = t; i < npieces; i += nth) {
+                    size_t ps, pe, as, ae;
+                    if (in_place) {
+                        as = a0 + i * P; ae = std::min(a1, as + P);
+                        ps = std::max(as, off); pe = std::min(ae, off + len);
+                    } else {
+                        ps = off + i * P; pe = std::min(off + len, ps + P);
+                        as = ps & ~(A - 1); ae = std::min((pe + A - 1) & ~(A - 1), fend);
+                    }
+                    uint8_t * d = in_place ? (uint8_t *) dst - (off - as) : bufs[t].get();
+                    size_t got = 0;
+                    const int64_t t0 = ggml_time_us();
+                    while (as + got < ae) {
+                        const ssize_t r = pread(fd, d + got, ae - as - got, (off_t) (as + got));
                         if (r < 0 && errno == EINTR) continue;
-                        if (r <= 0) { err[t] = r < 0 ? errno : -1; return; }
-                        b += (size_t) r;
+                        if (r < 0) { err[t] = errno; return; }
+                        if (r == 0) break;  // end of file inside the last aligned block
+                        got += (size_t) r;
                     }
-                });
-            }
-        } else {
-            const size_t A = std::max<size_t>(4096, file->read_alignment()), P = 64u << 20, fsize = file->size();
-            const size_t fend = (fsize + A - 1) & ~(A - 1);
-            if (padded && ((uintptr_t) dst - off) % A == 0) {
-                // aligned pieces [a0 + k P, a0 + (k + 1) P) read in place; the first and last stick out into the padding
-                const size_t a0 = off & ~(A - 1), a1 = std::min(fend, (off + len + A - 1) & ~(A - 1));
-                const size_t npieces = (a1 - a0 + P - 1) / P;
-                for (int t = 0; t < nth; t++) {
-                    threads.emplace_back([&, t] {
-                    llama_load_thread_unbind();
-                        for (size_t i = t; i < npieces; i += nth) {
-                            const size_t as = a0 + i * P, ae = std::min(a1, as + P);
-                            uint8_t * d = (uint8_t *) dst - (off - as);
-                            size_t got = 0;
-                            const int64_t t0 = ggml_time_us();
-                            while (as + got < ae) {
-                                const ssize_t r = pread(fd, d + got, ae - as - got, (off_t) (as + got));
-                                if (r < 0 && errno == EINTR) continue;
-                                if (r < 0) { err[t] = errno; return; }
-                                if (r == 0) break;  // end of file inside the last aligned block
-                                got += (size_t) r;
-                            }
-                            if (as + got < std::min(ae, off + len)) { err[t] = -1; return; }
-                            llama_dio_t_read += ggml_time_us() - t0; llama_dio_bytes += got;
-                        }
-                    });
+                    if (as + got < pe) { err[t] = -1; return; }
+                    const int64_t t1 = ggml_time_us();
+                    if (!in_place) memcpy((uint8_t *) dst + (ps - off), d + (ps - as), pe - ps);
+                    llama_dio_t_read += t1 - t0; llama_dio_t_copy += ggml_time_us() - t1; llama_dio_bytes += got;
                 }
-                for (auto & th : threads) th.join();
-                for (int t = 0; t < nth; t++) {
-                    if (err[t]) throw std::runtime_error(format("pread error: %s", err[t] > 0 ? strerror(err[t]) : "unexpected end of file"));
-                }
-                return;
-            }
-            // LLAMA_LOAD_POPULATE=1: fault the destination pages in (MADV_POPULATE_WRITE) before copying into them
-            static const bool populate = getenv("LLAMA_LOAD_POPULATE") && atoi(getenv("LLAMA_LOAD_POPULATE")) != 0;
-            static std::vector<std::unique_ptr<uint8_t, decltype(&free)>> bufs;
-            static size_t buf_size = 0;
-            const size_t need = P + 2 * A;
-            if ((int) bufs.size() < nth || buf_size < need) {
-                bufs.clear();
-                for (int t = 0; t < nth; t++) {
-                    void * p = nullptr;
-                    if (posix_memalign(&p, A, need) != 0) throw std::runtime_error("posix_memalign failed");
-                    bufs.emplace_back((uint8_t *) p, &free);
-                }
-                buf_size = need;
-            }
-            const size_t npieces = (len + P - 1) / P;
-            for (int t = 0; t < nth; t++) {
-                threads.emplace_back([&, t] {
-                    llama_load_thread_unbind();
-                    uint8_t * buf = bufs[t].get();
-                    for (size_t i = t; i < npieces; i += nth) {
-                        const size_t ps = off + i * P, pe = std::min(off + len, ps + P);
-                        const size_t as = ps & ~(A - 1), ae = std::min((pe + A - 1) & ~(A - 1), fend);
-                        size_t got = 0;
-                        const int64_t t0 = ggml_time_us();
-                        while (as + got < ae) {
-                            const ssize_t r = pread(fd, buf + got, ae - as - got, (off_t) (as + got));
-                            if (r < 0 && errno == EINTR) continue;
-                            if (r < 0) { err[t] = errno; return; }
-                            if (r == 0) break;  // end of file inside the last aligned block
-                            got += (size_t) r;
-                        }
-                        if (as + got < pe) { err[t] = -1; return; }
-                        const int64_t t1 = ggml_time_us();
-#if defined(__linux__)
-                        if (populate) {
-                            const uintptr_t pg = 4096, b = ((uintptr_t) dst + (ps - off)) & ~(pg - 1), e = ((uintptr_t) dst + (pe - off) + pg - 1) & ~(pg - 1);
-                            madvise((void *) b, e - b, 23 /* MADV_POPULATE_WRITE */);
-                        }
-#endif
-                        memcpy((uint8_t *) dst + (ps - off), buf + (ps - as), pe - ps);
-                        llama_dio_t_read += t1 - t0; llama_dio_t_copy += ggml_time_us() - t1; llama_dio_bytes += got;
-                    }
-                });
-            }
+            });
         }
         for (auto & th : threads) th.join();
         for (int t = 0; t < nth; t++) {
@@ -1735,6 +1688,7 @@ static void llama_read_at(llama_file * file, void * dst, size_t len, size_t off,
     }
 #endif
     GGML_UNUSED(nth);
+    GGML_UNUSED(padded);
     file->seek(off, SEEK_SET);
     file->read_raw(dst, len);
 }
@@ -1852,11 +1806,9 @@ bool llama_model_loader::load_all_data(
             ggml_backend_name(upload_backend));
     }
 
-    // LLAMA_LOAD_THREADS: threads for reading a tensor (default 1; from the Lustre page cache 16 threads were no
-    // faster, ~3 GB/s either way); LLAMA_LOAD_REUSE_BUF (default 1): one staging buffer for all staged tensors (sized
+    // LLAMA_LOAD_THREADS: threads for direct I/O reads (-lm dio, default 16; see llama_read_at); LLAMA_LOAD_REUSE_BUF (default 1): one staging buffer for all staged tensors (sized
     // by the first, i.e. biggest one) instead of a fresh allocation per tensor, whose pages the kernel zeroes every
     // time (Q8_0 qwen4exp: 68 -> 0.5 s); LLAMA_LOAD_TIME=1: print the time of staging allocation, reads and tensor_set
-    // (direct I/O: default 16 threads)
     static const int  load_threads = getenv("LLAMA_LOAD_THREADS") ? std::max(1, atoi(getenv("LLAMA_LOAD_THREADS"))) : (use_direct_io ? 16 : 1);
     static const bool reuse_buf    = !getenv("LLAMA_LOAD_REUSE_BUF") || atoi(getenv("LLAMA_LOAD_REUSE_BUF")) != 0;
     static const bool load_time    = getenv("LLAMA_LOAD_TIME") && atoi(getenv("LLAMA_LOAD_TIME")) != 0;
