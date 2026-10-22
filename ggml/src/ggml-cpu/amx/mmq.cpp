@@ -3546,6 +3546,7 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
 //     K block = [DK/32 k-steps][2 key tiles][16 d pairs][16 keys][2], V block = [DV/16 d tiles][16 key pairs][16 d][2];
 // (2) work item = (q head, 32 q rows), largest causal items first: S = Q K^T in 4 tiles, online softmax on
 //     AVX-512, P (bf16) V accumulated into an f32 O buffer through tiles. GGML_CPU_FA_AMX=0 disables (A/B: fa_amx)
+// DK and DV that are not multiples of 32 (vision encoder heads of 72) are zero-padded to DKp / DVp in Q, K, V and O.
 static bool amx_fa_shape_ok(const struct ggml_tensor * dst) {
     const struct ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2];
     float softcap, max_bias;
@@ -3553,10 +3554,15 @@ static bool amx_fa_shape_ok(const struct ggml_tensor * dst) {
     memcpy(&softcap,  (const float *) dst->op_params + 2, sizeof(float));
     const int64_t DK = k->ne[0], DV = v->ne[0];
     return q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
-        DK % 32 == 0 && DV % 32 == 0 && DK <= 512 && DV <= 512 && softcap == 0.0f && max_bias == 0.0f &&
+        DK % 8 == 0 && DV % 8 == 0 && DK <= 512 && DV <= 512 && softcap == 0.0f && max_bias == 0.0f &&
         dst->src[4] == nullptr && q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 && q->ne[1] >= 32 &&
         q->ne[2] % k->ne[2] == 0 && k->ne[2] == v->ne[2] && (!dst->src[3] || dst->src[3]->type == GGML_TYPE_F16) &&
         k->nb[0] == 2 && v->nb[0] == 2 && q->nb[0] == 4;
+}
+
+// mask of the first n (clamped to 0..16) lanes
+static inline __mmask16 amx_fa_tail(int64_t n) {
+    return n >= 16 ? (__mmask16) 0xFFFF : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1);
 }
 
 static int amx_fa_env() {
@@ -3570,14 +3576,16 @@ static size_t amx_fa_scratch(int64_t DK, int64_t DV) {
 
 extern "C" size_t ggml_cpu_amx_fa_wsize(const struct ggml_tensor * dst, int nth) {
     if (!amx_fa_env() || !amx_fa_shape_ok(dst)) return 0;
-    const int64_t DK = dst->src[1]->ne[0], DV = dst->src[2]->ne[0], NB = (dst->src[1]->ne[1] + 31) / 32;
+    const int64_t DK = GGML_PAD(dst->src[1]->ne[0], 32), DV = GGML_PAD(dst->src[2]->ne[0], 32), NB = (dst->src[1]->ne[1] + 31) / 32;
     return (size_t) dst->src[1]->ne[2] * NB * (DK + DV) * 64 + (size_t) nth * amx_fa_scratch(DK, DV) + 64;
 }
 
 extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
     if (!ggml_cpu_ab_pick("fa_amx", amx_fa_env()) || !amx_fa_shape_ok(dst)) return 0;
     const struct ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
-    const int64_t DK = k->ne[0], DV = v->ne[0], N = q->ne[1], H = q->ne[2], HK = k->ne[2], NK = k->ne[1];
+    // DK, DV: padded head sizes (layout strides); DK0, DV0: the tensors' own
+    const int64_t DK0 = k->ne[0], DV0 = v->ne[0], DK = GGML_PAD(DK0, 32), DV = GGML_PAD(DV0, 32);
+    const int64_t N = q->ne[1], H = q->ne[2], HK = k->ne[2], NK = k->ne[1];
     const int64_t NB = (NK + 31) / 32, NQT = (N + 31) / 32, KS = DK / 32;
     if (params->wsize < ggml_cpu_amx_fa_wsize(dst, params->nth)) return 0;
     float scale;
@@ -3606,8 +3614,9 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
                 for (int64_t sk = 0; sk < KS; ++sk) {
                     __m512i w = _mm512_setzero_si512();
                     if (kr) {
-                        const __m512 lo = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (kr + sk * 32)));
-                        const __m512 hi = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (kr + sk * 32 + 16)));
+                        const __mmask16 m0 = amx_fa_tail(DK0 - sk * 32), m1 = amx_fa_tail(DK0 - sk * 32 - 16);
+                        const __m512 lo = _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(m0, kr + sk * 32));
+                        const __m512 hi = _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(m1, kr + sk * 32 + 16));
                         w = (__m512i) _mm512_cvtne2ps_pbh(hi, lo);
                     }
                     int32_t * tile = (int32_t *) (Kp + ((size_t) sk * 2 + j / 16) * 512);
@@ -3620,8 +3629,9 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
                 const ggml_fp16_t * v0 = k0 < NK ? (const ggml_fp16_t *) ((const char *) v->data + k0 * v->nb[1] + h * v->nb[2]) : nullptr;
                 const ggml_fp16_t * v1 = k1 < NK ? (const ggml_fp16_t *) ((const char *) v->data + k1 * v->nb[1] + h * v->nb[2]) : nullptr;
                 for (int64_t u = 0; u < DV / 16; ++u) {
-                    const __m512 a = v0 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (v0 + u * 16))) : _mm512_setzero_ps();
-                    const __m512 c = v1 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (v1 + u * 16))) : _mm512_setzero_ps();
+                    const __mmask16 mu = amx_fa_tail(DV0 - u * 16);
+                    const __m512 a = v0 ? _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mu, v0 + u * 16)) : _mm512_setzero_ps();
+                    const __m512 c = v1 ? _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(mu, v1 + u * 16)) : _mm512_setzero_ps();
                     const __m512i ab = (__m512i) _mm512_cvtne2ps_pbh(c, a);  // lo 16 = a, hi 16 = c
                     _mm512_storeu_si512((__m512i *) (Vp + (size_t) u * 512 + r * 32), _mm512_permutexvar_epi16(pair_idx, ab));
                 }
@@ -3646,7 +3656,8 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
             const float * qr = (const float *) ((const char *) q->data + (q0 + r) * q->nb[1] + hq * q->nb[2]);
             const __m512 sc = _mm512_set1_ps(scale);
             for (int64_t d = 0; d < DK; d += 32) {
-                const __m512 lo = _mm512_mul_ps(_mm512_loadu_ps(qr + d), sc), hi = _mm512_mul_ps(_mm512_loadu_ps(qr + d + 16), sc);
+                const __m512 lo = _mm512_mul_ps(_mm512_maskz_loadu_ps(amx_fa_tail(DK0 - d), qr + d), sc);
+                const __m512 hi = _mm512_mul_ps(_mm512_maskz_loadu_ps(amx_fa_tail(DK0 - d - 16), qr + d + 16), sc);
                 _mm512_storeu_si512((__m512i *) (qb + d), (__m512i) _mm512_cvtne2ps_pbh(hi, lo));
             }
         }
@@ -3741,7 +3752,7 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
             const __m512 inv = _mm512_set1_ps(l[r] == 0.0f ? 0.0f : 1.0f / l[r]);
             float * out = (float *) ((char *) dst->data + (hq + (q0 + r) * dst->ne[1]) * dst->nb[1]);
             const float * o = O + (size_t) r * DV;
-            for (int64_t d = 0; d < DV; d += 16) _mm512_storeu_ps(out + d, _mm512_mul_ps(_mm512_loadu_ps(o + d), inv));
+            for (int64_t d = 0; d < DV0; d += 16) _mm512_mask_storeu_ps(out + d, amx_fa_tail(DV0 - d), _mm512_mul_ps(_mm512_loadu_ps(o + d), inv));
         }
     }
     return 1;
