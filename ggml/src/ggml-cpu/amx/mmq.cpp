@@ -3766,6 +3766,7 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
 // threads on the first call and kept per tensor; A goes in the work-buffer ring. GGML_CPU_F32_AMX=0 disables
 // K and N that are not multiples of 32 (vision encoder FFN of 4304) are zero-padded in the A and weight tiles.
 // GGML_CPU_F32_AMX_BF16W_PREC=1: one product (A hi only) for bf16 weights (default 2)
+// GGML_CPU_F32_AMX_MB_OUTER=1: items in row-block-major order (a thread keeps its A rows in L2 across the strips)
 // (A/B: f32amx)
 static bool amx_mm_f32_ok(const struct ggml_tensor * dst) {
     const struct ggml_tensor * a = dst->src[0], * b = dst->src[1];
@@ -3805,6 +3806,7 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
     static const int dbg = getenv("GGML_CPU_F32_AMX_DBG") ? atoi(getenv("GGML_CPU_F32_AMX_DBG")) : 0;
     static const int bf16w_prec = getenv("GGML_CPU_F32_AMX_BF16W_PREC") ? atoi(getenv("GGML_CPU_F32_AMX_BF16W_PREC")) : 2;
     const bool two = W->type != GGML_TYPE_BF16 || bf16w_prec >= 2;
+    static const int mb_outer = getenv("GGML_CPU_F32_AMX_MB_OUTER") ? atoi(getenv("GGML_CPU_F32_AMX_MB_OUTER")) : 0;
     static std::mutex mtx;
     static std::unordered_map<const void *, std::vector<ggml_bf16_t>> cache;
     static std::atomic<ggml_bf16_t *> cur_b{nullptr};
@@ -3878,7 +3880,7 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
         (long long) (c1 - c0), (long long) (c2 - c1), (long long) (c3 - c2), (long long) (ggml_time_us() - c3)); } }
         ft { dbg && (params->ith == 0 || params->ith == params->nth - 1), params->ith, c0, c1, c2, c3 };
     for (int it = ib; it < ie; ++it) {
-        const int64_t cb = it / MB, mb = it % MB, r = mb * 32;
+        const int64_t cb = mb_outer ? it % NBc : it / MB, mb = mb_outer ? it / NBc : it % MB, r = mb * 32;
         const ggml_bf16_t * Bh = B + cb * strip;
         _tile_zero(4); _tile_zero(5); _tile_zero(6); _tile_zero(7);
         for (int64_t kb = 0; kb < KB; ++kb) {
