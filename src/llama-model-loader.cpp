@@ -1701,11 +1701,12 @@ bool llama_model_loader::load_all_data(
             ggml_backend_name(upload_backend));
     }
 
-    // LLAMA_LOAD_THREADS: threads for reading a tensor (default 1); LLAMA_LOAD_REUSE_BUF=1: one staging buffer for
-    // all staged tensors (sized by the first, i.e. biggest one) instead of a fresh allocation per tensor, whose pages
-    // the kernel zeroes every time; LLAMA_LOAD_TIME=1: print the time of staging allocation, reads and tensor_set
+    // LLAMA_LOAD_THREADS: threads for reading a tensor (default 1; from the Lustre page cache 16 threads were no
+    // faster, ~3 GB/s either way); LLAMA_LOAD_REUSE_BUF (default 1): one staging buffer for all staged tensors (sized
+    // by the first, i.e. biggest one) instead of a fresh allocation per tensor, whose pages the kernel zeroes every
+    // time (Q8_0 qwen4exp: 68 -> 0.5 s); LLAMA_LOAD_TIME=1: print the time of staging allocation, reads and tensor_set
     static const int  load_threads = getenv("LLAMA_LOAD_THREADS") ? std::max(1, atoi(getenv("LLAMA_LOAD_THREADS"))) : 1;
-    static const bool reuse_buf    = getenv("LLAMA_LOAD_REUSE_BUF") && atoi(getenv("LLAMA_LOAD_REUSE_BUF")) != 0;
+    static const bool reuse_buf    = !getenv("LLAMA_LOAD_REUSE_BUF") || atoi(getenv("LLAMA_LOAD_REUSE_BUF")) != 0;
     static const bool load_time    = getenv("LLAMA_LOAD_TIME") && atoi(getenv("LLAMA_LOAD_TIME")) != 0;
     int64_t t_alloc = 0, t_read = 0, t_set = 0;
     std::vector<no_init<uint8_t>> staging;

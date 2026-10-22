@@ -2364,9 +2364,10 @@ void ggml_backend_amx_convert_weight(struct ggml_tensor * tensor, const void * d
     const int K = tensor->ne[0]; // ne0: in_features
     const int N = tensor->ne[1]; // ne1: out_features
 
-    // GGML_AMX_CONVERT_FLAT=1: one parallel region over (expert, column tile) instead of one per expert; MoE
-    // weights have 512 experts of only N/16 = 40-160 tiles each, too little work per region for all threads
-    static const bool flat = getenv("GGML_AMX_CONVERT_FLAT") && atoi(getenv("GGML_AMX_CONVERT_FLAT")) != 0;
+    // one parallel region over (expert, column tile) instead of one per expert: MoE weights have 512 experts of only
+    // N/16 = 40-160 tiles each, too little work per region for all threads (Q8_0 qwen4exp: 80 -> 1.6 s, 37.8M ->
+    // 0.33M context switches). GGML_AMX_CONVERT_FLAT=0 converts expert by expert
+    static const bool flat = !getenv("GGML_AMX_CONVERT_FLAT") || atoi(getenv("GGML_AMX_CONVERT_FLAT")) != 0;
     GGML_DISPATCH_QTYPES(TYPE, [&] {
         const size_t packed_size = (size_t) N * get_row_size<type, blck_size>(K);
         if (flat && tensor->ne[2] > 1) {
