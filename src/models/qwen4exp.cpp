@@ -1166,9 +1166,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     const auto & layer = model.layers[il];
     // shared expert built inside build_moe_ffn, next to the routed experts' gate/up/activation and down, so the CPU
-    // backend computes it with them (like shared-expert fusion in GPU MoE kernels). LLAMA_SHEXP_INLINE=0 disables
-    static const bool shexp_inline = !getenv("LLAMA_SHEXP_INLINE") || atoi(getenv("LLAMA_SHEXP_INLINE")) != 0;
-    const bool inline_shexp = shexp_inline && layer.ffn_up_shexp && layer.ffn_gate_shexp && layer.ffn_down_shexp &&
+    // backend computes it with them (like shared-expert fusion in GPU MoE kernels; the CPU fusion itself has the
+    // switch GGML_CPU_MOE_SHARED)
+    const bool inline_shexp = layer.ffn_up_shexp && layer.ffn_gate_shexp && layer.ffn_down_shexp &&
         !layer.ffn_up_shexp_s && !layer.ffn_gate_shexp_s && !layer.ffn_down_shexp_s;
     ggml_tensor * sh_act  = nullptr;
     ggml_tensor * sh_down = nullptr;
