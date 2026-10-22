@@ -3765,6 +3765,7 @@ extern "C" int ggml_cpu_amx_flash_attn(const struct ggml_compute_params * params
 // cost 984 vs 694 us; one product (A hi only) raised KLD to 0.0371. The weights are converted to bf16 tiles by all
 // threads on the first call and kept per tensor; A goes in the work-buffer ring. GGML_CPU_F32_AMX=0 disables
 // K and N that are not multiples of 32 (vision encoder FFN of 4304) are zero-padded in the A and weight tiles.
+// GGML_CPU_F32_AMX_BF16W_PREC=1: one product (A hi only) for bf16 weights (default 2)
 // (A/B: f32amx)
 static bool amx_mm_f32_ok(const struct ggml_tensor * dst) {
     const struct ggml_tensor * a = dst->src[0], * b = dst->src[1];
@@ -3802,6 +3803,8 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
     const __m512i col_idx = _mm512_set_epi32(15 * 16, 14 * 16, 13 * 16, 12 * 16, 11 * 16, 10 * 16, 9 * 16, 8 * 16,
                                              7 * 16, 6 * 16, 5 * 16, 4 * 16, 3 * 16, 2 * 16, 16, 0);
     static const int dbg = getenv("GGML_CPU_F32_AMX_DBG") ? atoi(getenv("GGML_CPU_F32_AMX_DBG")) : 0;
+    static const int bf16w_prec = getenv("GGML_CPU_F32_AMX_BF16W_PREC") ? atoi(getenv("GGML_CPU_F32_AMX_BF16W_PREC")) : 2;
+    const bool two = W->type != GGML_TYPE_BF16 || bf16w_prec >= 2;
     static std::mutex mtx;
     static std::unordered_map<const void *, std::vector<ggml_bf16_t>> cache;
     static std::atomic<ggml_bf16_t *> cur_b{nullptr};
@@ -3884,6 +3887,7 @@ extern "C" int ggml_cpu_amx_mm_f32(const struct ggml_compute_params * params, st
             _tile_loadd(2, ah0 + (size_t) r * K + kb * 32, K * 2);
             _tile_loadd(3, ah0 + (size_t) (r + 16) * K + kb * 32, K * 2);
             _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
+            if (!two) continue;
             _tile_loadd(2, al0 + (size_t) r * K + kb * 32, K * 2);
             _tile_loadd(3, al0 + (size_t) (r + 16) * K + kb * 32, K * 2);
             _tile_dpbf16ps(4, 2, 0); _tile_dpbf16ps(5, 3, 0); _tile_dpbf16ps(6, 2, 1); _tile_dpbf16ps(7, 3, 1);
