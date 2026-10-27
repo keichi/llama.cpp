@@ -2010,6 +2010,33 @@ static void ggml_compute_forward_concat_f16(
     }
 }
 
+#if defined(__AVX512F__)
+// in-register 16x16 f32 transpose: v[i] holds row i on entry and column i on return
+static inline void ggml_avx512_transpose16(__m512 v[16]) {
+    __m512 t[16];
+    for (int i = 0; i < 16; i += 2) {
+        t[i]     = _mm512_unpacklo_ps(v[i], v[i + 1]);
+        t[i + 1] = _mm512_unpackhi_ps(v[i], v[i + 1]);
+    }
+    for (int i = 0; i < 16; i += 4) {
+        v[i]     = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[i]),     _mm512_castps_pd(t[i + 2])));
+        v[i + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[i]),     _mm512_castps_pd(t[i + 2])));
+        v[i + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[i + 1]), _mm512_castps_pd(t[i + 3])));
+        v[i + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[i + 1]), _mm512_castps_pd(t[i + 3])));
+    }
+    for (int h = 0; h < 16; h += 8) {
+        for (int i = 0; i < 4; i++) {
+            t[h + i]     = _mm512_shuffle_f32x4(v[h + i], v[h + i + 4], 0x88);
+            t[h + i + 4] = _mm512_shuffle_f32x4(v[h + i], v[h + i + 4], 0xdd);
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        v[i]     = _mm512_shuffle_f32x4(t[i], t[i + 8], 0x88);
+        v[i + 8] = _mm512_shuffle_f32x4(t[i], t[i + 8], 0xdd);
+    }
+}
+#endif
+
 static void ggml_compute_forward_concat_f32(
     const ggml_compute_params * params,
     ggml_tensor * dst) {
@@ -2039,6 +2066,41 @@ static void ggml_compute_forward_concat_f32(
     const bool    cont0 = dim == 0 && nb00 == sizeof(float) && nb10 == sizeof(float) && nb0 == sizeof(float);
 
 #if defined(__AVX512F__)
+    // the same layout, 16 rows x 16 tokens at a time: 16 full loads of src1 (one per token, 16 rows each),
+    // transposed in registers, instead of a 16-element gather per 16 outputs. GGML_CPU_CONCAT_TT=0 (A/B: concat_tt)
+    static const int concat_tt = getenv("GGML_CPU_CONCAT_TT") ? atoi(getenv("GGML_CPU_CONCAT_TT")) : 1;
+    if (dim == 0 && nb00 == sizeof(float) && nb0 == sizeof(float) && nb11 == sizeof(float) && ne1 % 16 == 0 &&
+        ggml_cpu_ab_pick("concat_tt", concat_tt)) {
+        const int64_t nbk = ne1/16*ne2*ne3;
+        const int64_t dk = (nbk + nth - 1)/nth, k0 = dk*ith, k1 = MIN(k0 + dk, nbk);
+        for (int64_t k = k0; k < k1; k++) {
+            const int64_t i1 = k%(ne1/16)*16, i2 = k/(ne1/16)%ne2, i3 = k/(ne1/16*ne2);
+            float * y = (float *)((char *)dst->data + i1*nb1 + i2*nb2 + i3*nb3);
+            const char * a = (const char *)src0->data + i1*nb01 + i2*nb02 + i3*nb03;
+            const char * b = (const char *)src1->data + i1*nb11 + i2*nb12 + i3*nb13;
+            for (int r = 0; r < 16; r++) {
+                memcpy((char *) y + r*nb1, a + r*nb01, ne00*sizeof(float));
+            }
+            int64_t t = 0;
+            for (; t + 16 <= ne10; t += 16) {
+                __m512 v[16];
+                for (int j = 0; j < 16; j++) {
+                    v[j] = _mm512_loadu_ps((const float *) (b + (t + j)*nb10));
+                }
+                ggml_avx512_transpose16(v);
+                for (int r = 0; r < 16; r++) {
+                    _mm512_storeu_ps((float *) ((char *) y + r*nb1) + ne00 + t, v[r]);
+                }
+            }
+            for (; t < ne10; t++) {
+                for (int r = 0; r < 16; r++) {
+                    ((float *) ((char *) y + r*nb1))[ne00 + t] = ((const float *) (b + t*nb10))[r];
+                }
+            }
+        }
+        return;
+    }
+
     // dim 0 with a transposed src1 (qwen4exp / delta-net conv input: concat(state, transpose(x))): per row, gather
     // 16 tokens of src1 at a time instead of one element per index computation. GGML_CPU_CONCAT_T=0 (A/B: concat_t)
     static const int concat_t = getenv("GGML_CPU_CONCAT_T") ? atoi(getenv("GGML_CPU_CONCAT_T")) : 1;
