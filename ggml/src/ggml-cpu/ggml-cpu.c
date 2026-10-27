@@ -3364,19 +3364,32 @@ static double opprof_node_bytes(const struct ggml_tensor * n) {
 }
 static double opprof_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
 // GGML_CPU_OPPROF=3 (group mode): each thread's own compute time on the big nodes, to see which threads the barrier waits for
+// rows: all big nodes, then by the weight name (first src)
 #define OPPROF_T 1024
-static double opprof_big_t[OPPROF_T];
+static const char * opprof_big_names[] = { "(all)", "attn_qkv", "ssm_out", "ffn_gate_exps", "ffn_down_exps", "output.weight", "attn_q.", "(other)" };
+#define OPPROF_BK ((int) (sizeof(opprof_big_names)/sizeof(opprof_big_names[0])))
+static double opprof_big_t[OPPROF_BK][OPPROF_T];
 static int    opprof_big_nth = 0, opprof_big_a = 0;
+static int opprof_big_kind(const struct ggml_tensor * n) {
+    const char * w = n->src[0] ? n->src[0]->name : "";
+    for (int k = 1; k < OPPROF_BK - 1; k++) if (strstr(w, opprof_big_names[k])) return k;
+    return OPPROF_BK - 1;
+}
 static void opprof_dump_big(void) {
     if (opprof_big_nth == 0) return;
-    double sa = 0, sb = 0, mn = 1e30, mx = 0;
-    for (int i = 0; i < opprof_big_nth; i++) {
-        if (i < opprof_big_a) sa += opprof_big_t[i]; else sb += opprof_big_t[i];
-        mn = MIN(mn, opprof_big_t[i]); mx = MAX(mx, opprof_big_t[i]);
+    for (int k = 0; k < OPPROF_BK; k++) {
+        const double * t = opprof_big_t[k];
+        double sa = 0, sb = 0, mn = 1e30, mx = 0;
+        for (int i = 0; i < opprof_big_nth; i++) {
+            if (i < opprof_big_a) sa += t[i]; else sb += t[i];
+            mn = MIN(mn, t[i]); mx = MAX(mx, t[i]);
+        }
+        if (mx == 0) continue;
+        fprintf(stderr, "\n==== opprof big nodes per thread (s), %s: group A (%d) mean %.3f, group B (%d) mean %.3f, min %.3f, max %.3f ====\n",
+                opprof_big_names[k], opprof_big_a, sa / MAX(1, opprof_big_a), opprof_big_nth - opprof_big_a,
+                sb / MAX(1, opprof_big_nth - opprof_big_a), mn, mx);
+        for (int i = 0; i < opprof_big_nth; i++) fprintf(stderr, "%4d %.3f%s", i, t[i], i % 8 == 7 ? "\n" : "  ");
     }
-    fprintf(stderr, "\n==== opprof big nodes per thread (s): group A (%d) mean %.3f, group B (%d) mean %.3f, min %.3f, max %.3f ====\n",
-            opprof_big_a, sa / MAX(1, opprof_big_a), opprof_big_nth - opprof_big_a, sb / MAX(1, opprof_big_nth - opprof_big_a), mn, mx);
-    for (int i = 0; i < opprof_big_nth; i++) fprintf(stderr, "%4d %.3f%s", i, opprof_big_t[i], i % 8 == 7 ? "\n" : "  ");
     fprintf(stderr, "\n");
 }
 static void opprof_dump(void) {
@@ -3540,7 +3553,9 @@ static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct 
             end = node_n + ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
             if (end == node_n) ggml_compute_forward(&params, node);
             if (opprof_on >= 3 && ith < OPPROF_T) {
-                opprof_big_t[ith] += opprof_now() - bt0;
+                const double dt = opprof_now() - bt0;
+                opprof_big_t[0][ith] += dt;
+                opprof_big_t[opprof_big_kind(node)][ith] += dt;
                 if (ith == 0) { opprof_big_nth = MIN(params.nth, OPPROF_T); opprof_big_a = A; }
             }
         } else if (in_a) {
