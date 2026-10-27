@@ -3363,6 +3363,22 @@ static double opprof_node_bytes(const struct ggml_tensor * n) {
     return b;
 }
 static double opprof_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
+// GGML_CPU_OPPROF=3 (group mode): each thread's own compute time on the big nodes, to see which threads the barrier waits for
+#define OPPROF_T 1024
+static double opprof_big_t[OPPROF_T];
+static int    opprof_big_nth = 0, opprof_big_a = 0;
+static void opprof_dump_big(void) {
+    if (opprof_big_nth == 0) return;
+    double sa = 0, sb = 0, mn = 1e30, mx = 0;
+    for (int i = 0; i < opprof_big_nth; i++) {
+        (i < opprof_big_a ? sa : sb) += opprof_big_t[i];
+        mn = MIN(mn, opprof_big_t[i]); mx = MAX(mx, opprof_big_t[i]);
+    }
+    fprintf(stderr, "\n==== opprof big nodes per thread (s): group A (%d) mean %.3f, group B (%d) mean %.3f, min %.3f, max %.3f ====\n",
+            opprof_big_a, sa / MAX(1, opprof_big_a), opprof_big_nth - opprof_big_a, sb / MAX(1, opprof_big_nth - opprof_big_a), mn, mx);
+    for (int i = 0; i < opprof_big_nth; i++) fprintf(stderr, "%4d %.3f%s", i, opprof_big_t[i], i % 8 == 7 ? "\n" : "  ");
+    fprintf(stderr, "\n");
+}
 static void opprof_dump(void) {
     double all = 0; for (int i = 0; i < OPPROF_N; i++) all += opprof_tot[i];
     fprintf(stderr, "\n==== opprof (thread 0) total %.3f s ====\n%-24s %10s %10s %10s %6s %9s\n", all, "op", "count", "comp_s", "tot_s", "%", "act_GB/s");
@@ -3520,8 +3536,13 @@ static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct 
 
         if (big) {
             ggml_cpu_grp = 2;
+            const double bt0 = opprof_on >= 3 ? opprof_now() : 0;
             end = node_n + ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
             if (end == node_n) ggml_compute_forward(&params, node);
+            if (opprof_on >= 3 && ith < OPPROF_T) {
+                opprof_big_t[ith] += opprof_now() - bt0;
+                if (ith == 0) { opprof_big_nth = MIN(params.nth, OPPROF_T); opprof_big_a = A; }
+            }
         } else if (in_a) {
             struct ggml_compute_params pa = params;
             pa.nth = A;
@@ -3941,7 +3962,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     // group A/B: "off" keeps the groups but treats no node as big, i.e. only the first A threads work
     ggml_cpu_grp_now   = ggml_cpu_grp_a;
     ggml_cpu_big_now   = ggml_cpu_ab_pick("group", 1) ? ggml_cpu_big_bytes : LONG_MAX;
-    if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") ? MAX(1, atoi(getenv("GGML_CPU_OPPROF"))) : 0; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); } }
+    if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") ? MAX(1, atoi(getenv("GGML_CPU_OPPROF"))) : 0; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); atexit(opprof_dump_big); } }
     ggml_cpu_init();
 
     GGML_ASSERT(cplan);
