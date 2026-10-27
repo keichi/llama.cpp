@@ -800,6 +800,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+
+    // every block fits in the top-k: the selection is every visible cell, i.e. the causal mask itself,
+    // so attend densely (the caches above are still written for later, longer contexts)
+    // LLAMA_QSA_FULLSEL=1 scores and selects anyway
+    static const bool fullsel = getenv("LLAMA_QSA_FULLSEL") && atoi(getenv("LLAMA_QSA_FULLSEL")) != 0;
+    if (!fullsel && n_pool*kpool <= (int64_t) hparams.indexer_top_k) {
+        return nullptr;
+    }
+
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
