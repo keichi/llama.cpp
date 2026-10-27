@@ -2679,8 +2679,17 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
             // (GGML_CPU_AB=nosplitk switches to -1 on alternate graphs)
             static const int items_per_thread = getenv("GGML_AMX_SPLITK") ? atoi(getenv("GGML_AMX_SPLITK")) : 0;
             const int target = std::max(1, items_per_thread) * params->nth;
+            // GGML_AMX_KSBAL=1 (default, A/B: ksbal): the busiest thread runs ceil(work*KS/nth) items of 1/KS block each, so
+            // take the smallest KS within 3% of the best (ssm_out [6144,2560]: 40 blocks on 64 threads left 24 idle; KS=8 fills them)
+            static const int ksbal = getenv("GGML_AMX_KSBAL") ? atoi(getenv("GGML_AMX_KSBAL")) : 1;
             if (items_per_thread < 0 || ggml_cpu_ab_pick("nosplitk", 0)) {
                 // no split
+            } else if (items_per_thread == 0 && ggml_cpu_ab_pick("ksbal", ksbal)) {
+                const int nth = params->nth, kmax = std::max(1, std::min(16, KB / 8));
+                auto cost = [&](int ks) { return (double) div_up(work * ks, nth) / ks; };
+                double best = cost(1);
+                for (int ks = 2; ks <= kmax; ++ks) best = std::min(best, cost(ks));
+                while (KS < kmax && cost(KS) > best * 1.03) ++KS;
             } else if (items_per_thread == 0 ? work < params->nth : work < target) {
                 KS = std::max(1, std::min(items_per_thread == 0 ? params->nth / work : (target + work - 1) / work, KB / 8));
             }
