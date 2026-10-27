@@ -3505,6 +3505,8 @@ static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct 
     const struct ggml_cplan  * cplan  = tp->cplan;
     const int A = ggml_cpu_grp_now, ith = state->ith;
     const bool in_a = ith < A;
+    // opprof: thread 0 (in group A) sees every node, as in the plain loop
+    const int prof = ith == 0 && opprof_on > 0;
 
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -3513,6 +3515,8 @@ static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct 
         }
         const bool big = ggml_cpu_node_big(node);
         int end = node_n;
+        bool solo = false;
+        const double pt0 = prof ? opprof_now() : 0; const int pk = opprof_key(node); const int pw = prof ? opprof_wkey(node) : -1;
 
         if (big) {
             ggml_cpu_grp = 2;
@@ -3522,7 +3526,8 @@ static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct 
             struct ggml_compute_params pa = params;
             pa.nth = A;
             if (A > 1 && ggml_cpu_node_is_solo(node)) {
-                end = ggml_cpu_solo_run(cgraph, node_n, &params, false);
+                end = ggml_cpu_solo_run(cgraph, node_n, &params, prof);
+                solo = true;
             } else {
                 ggml_cpu_grp = 1;
                 const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &pa, cplan);
@@ -3536,17 +3541,26 @@ static void ggml_graph_compute_groups(struct ggml_compute_state * state, struct 
         // (group B skips small nodes one by one; a solo run or fused run of small nodes never ends in a big
         // one, so checking each skipped node's successor finds exactly the all-barriers group A takes)
         node_n = end;
+        const double pt1 = prof ? opprof_now() : 0;
 
         const int next = ggml_cpu_next_node(cgraph, node_n);
+        if (next < cgraph->n_nodes) {
+            if (big || ggml_cpu_node_big(cgraph->nodes[next])) {
+                ggml_cpu_grp = 2;
+                ggml_barrier(tp);
+            } else if (in_a) {
+                ggml_cpu_grp = 1;
+                ggml_barrier(tp);
+            }
+        }
+        if (prof) {
+            // a solo run accounts its own nodes; its barrier goes to the solo-segment row as in the plain loop
+            if (solo) { opprof_tot[OPPROF_N - 1] += opprof_now() - pt1; opprof_cnt[OPPROF_N - 1]++; }
+            else { opprof_comp[pk] += pt1 - pt0; opprof_tot[pk] += opprof_now() - pt0; opprof_cnt[pk]++; opprof_bytes[pk] += opprof_node_bytes(node);
+                if (pw >= 0) { opprof_wcomp[pw] += pt1 - pt0; opprof_wtot[pw] += opprof_now() - pt0; opprof_wcnt[pw]++; } }
+        }
         if (next >= cgraph->n_nodes) {
             break;
-        }
-        if (big || ggml_cpu_node_big(cgraph->nodes[next])) {
-            ggml_cpu_grp = 2;
-            ggml_barrier(tp);
-        } else if (in_a) {
-            ggml_cpu_grp = 1;
-            ggml_barrier(tp);
         }
     }
     ggml_cpu_grp = 2;
