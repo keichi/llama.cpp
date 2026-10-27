@@ -811,7 +811,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
 
     // every pool is selected: attend densely (the caches above are still written for later, longer contexts)
-    if (inp_kpool->sel_all) {
+    // the MTP block always selects: attending densely there drafts out-of-vocabulary tokens (cause not found),
+    // and one layer of a few tokens costs little
+    if (inp_kpool->sel_all && il < (int) hparams.n_layer()) {
         return nullptr;
     }
 
