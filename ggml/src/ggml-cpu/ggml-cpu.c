@@ -3371,7 +3371,7 @@ static void opprof_dump_big(void) {
     if (opprof_big_nth == 0) return;
     double sa = 0, sb = 0, mn = 1e30, mx = 0;
     for (int i = 0; i < opprof_big_nth; i++) {
-        (i < opprof_big_a ? sa : sb) += opprof_big_t[i];
+        if (i < opprof_big_a) sa += opprof_big_t[i]; else sb += opprof_big_t[i];
         mn = MIN(mn, opprof_big_t[i]); mx = MAX(mx, opprof_big_t[i]);
     }
     fprintf(stderr, "\n==== opprof big nodes per thread (s): group A (%d) mean %.3f, group B (%d) mean %.3f, min %.3f, max %.3f ====\n",
