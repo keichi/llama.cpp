@@ -705,6 +705,7 @@ public:
     // with at most sel_all_max complete pools every visible cell is selected (-1: always score and select)
     int64_t sel_all_max = -1;
     bool    sel_all     = false;
+    bool    sel_dense   = false;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -735,8 +736,10 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_kv  = mctx_idx->get_n_kv();
     // every pool fits in the top-k: the selection is every visible cell, i.e. the causal mask itself
     // LLAMA_QSA_FULLSEL=1 scores and selects anyway
-    static const bool fullsel = getenv("LLAMA_QSA_FULLSEL") && atoi(getenv("LLAMA_QSA_FULLSEL")) != 0;
+    // LLAMA_QSA_FULLSEL=2 (diagnostic) scores and selects, then attends densely anyway
+    static const int fullsel = getenv("LLAMA_QSA_FULLSEL") ? atoi(getenv("LLAMA_QSA_FULLSEL")) : 0;
     inp->sel_all_max = fullsel ? -1 : hparams.indexer_top_k / kpool;
+    inp->sel_dense   = fullsel == 2;
     inp->sel_all     = (int64_t) mctx_hyb->get_n_kpool_real() <= inp->sel_all_max;
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
@@ -890,6 +893,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             row, row*kq_mask->ne[1], row*kq_mask->ne[1]*kq_mask->ne[2], 0);
     sel = ggml_add(ctx0, sel, kq_mask);
     cb(sel, "indexer_sel", il);
+
+    if (inp_kpool->sel_dense) {
+        ggml_build_forward_expand(gf, sel);
+        return nullptr;
+    }
 
     return sel;
 }
