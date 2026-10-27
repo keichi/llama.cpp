@@ -682,6 +682,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
+        res &= sel_all           == ((int64_t) mctx->get_n_kpool_real() <= sel_all_max);
 
         return res;
     }
@@ -701,6 +702,9 @@ public:
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
+    // with at most sel_all_max complete pools every visible cell is selected (-1: always score and select)
+    int64_t sel_all_max = -1;
+    bool    sel_all     = false;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -729,6 +733,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
     inp->n_kv  = mctx_idx->get_n_kv();
+    // every pool fits in the top-k: the selection is every visible cell, i.e. the causal mask itself
+    // LLAMA_QSA_FULLSEL=1 scores and selects anyway
+    static const bool fullsel = getenv("LLAMA_QSA_FULLSEL") && atoi(getenv("LLAMA_QSA_FULLSEL")) != 0;
+    inp->sel_all_max = fullsel ? -1 : hparams.indexer_top_k / kpool;
+    inp->sel_all     = (int64_t) mctx_hyb->get_n_kpool_real() <= inp->sel_all_max;
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
@@ -801,11 +810,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
 
-    // every block fits in the top-k: the selection is every visible cell, i.e. the causal mask itself,
-    // so attend densely (the caches above are still written for later, longer contexts)
-    // LLAMA_QSA_FULLSEL=1 scores and selects anyway
-    static const bool fullsel = getenv("LLAMA_QSA_FULLSEL") && atoi(getenv("LLAMA_QSA_FULLSEL")) != 0;
-    if (!fullsel && n_pool*kpool <= (int64_t) hparams.indexer_top_k) {
+    // every pool is selected: attend densely (the caches above are still written for later, longer contexts)
+    if (inp_kpool->sel_all) {
         return nullptr;
     }
 
