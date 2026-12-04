@@ -159,6 +159,9 @@ int main(int argc, char ** argv) {
 
     const auto t_dec_start = ggml_time_us();
 
+    // host-side split of the decode loop (us): draft generation, target verify, speculative process, sampling, rest
+    int64_t t_draft = 0, t_verify = 0, t_spec = 0, t_sample = 0, n_steps = 0;
+
     while (true) {
         // generate or reuse draft tokens
         //
@@ -193,7 +196,9 @@ int main(int argc, char ** argv) {
                 /* .prompt     = */ &prompt_tgt,
                 /* .result     = */ &draft, // output
             };
+            const int64_t t0 = ggml_time_us();
             common_speculative_draft(spec);
+            t_draft += ggml_time_us() - t0;
 
             // save a checkpoint of the target context before evaluating the draft
             // this allows us to restore the state if partial draft acceptance occurs
@@ -229,14 +234,19 @@ int main(int argc, char ** argv) {
             }
 
 
+            const int64_t t0 = ggml_time_us();
             llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get());
+            t_verify += ggml_time_us() - t0;
+            n_steps++;
         }
 
         // feed the batch to the speculative implementation(s) - this drives the draft model, MTP, Eagle3, etc.
+        const int64_t t_sp0 = ggml_time_us();
         if (!common_speculative_process(spec, batch_tgt)) {
             LOG_ERR("%s", "failed to process speculative batch\n");
             break;
         }
+        t_spec += ggml_time_us() - t_sp0;
 
         // only save the sampler sampler state if we use checkpoints
         common_sampler_ptr smpl_save;
@@ -254,7 +264,9 @@ int main(int argc, char ** argv) {
         // available logits from the batch and sample the next token until we run out of logits or the sampler
         // disagrees with the draft
         //
+        const int64_t t_sm0 = ggml_time_us();
         auto ids = common_sampler_sample_and_accept_n(smpl.get(), ctx_tgt, draft);
+        t_sample += ggml_time_us() - t_sm0;
 
         //LOG_DBG("ids: %s\n", string_from(ctx_tgt, ids).c_str());
 
@@ -341,6 +353,12 @@ int main(int argc, char ** argv) {
     }
 
     auto t_dec_end = ggml_time_us();
+    {
+        const double tot = (double) (t_dec_end - t_dec_start), ns = (double) std::max<int64_t>(n_steps, 1);
+        LOG_INF("step split (ms per step, %lld steps): draft %.2f | verify %.2f | spec process %.2f | sample %.2f | rest %.2f | total %.2f\n",
+                (long long) n_steps, t_draft / ns / 1e3, t_verify / ns / 1e3, t_spec / ns / 1e3, t_sample / ns / 1e3,
+                (tot - t_draft - t_verify - t_spec - t_sample) / ns / 1e3, tot / ns / 1e3);
+    }
 
     const int n_input = inp.size();
 
