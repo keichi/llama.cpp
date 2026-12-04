@@ -2995,14 +2995,42 @@ static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor 
             }
         }
         // plain q8_0 weights: one item per 16 rows, after the AMX column blocks
-        int n_items = (int) (cols / BN);
+        const int n_amx = (int) (cols / BN);
+        // split-K (GGML_AMX_MM1_SPLITK, default on; A/B: mm1splitk): with fewer column blocks than half the threads
+        // (qwen4exp hc_down [8192, 256]: 16 blocks of 16 for 32 threads), each block is cut into KS slices of K that
+        // write partial sums; a barrier, then the threads add the slices. Each AMX item is then (block, slice)
+        static const int splitk_env = getenv("GGML_AMX_MM1_SPLITK") ? atoi(getenv("GGML_AMX_MM1_SPLITK")) : 1;
+        constexpr int64_t kPartialMax = 1 << 16;
+        static float partial[kPartialMax];
+        int KS = 1;
+        if (!glu && n_amx > 0 && 2 * n_amx <= params->nth && ggml_cpu_ab_pick("mm1splitk", splitk_env)) {
+            KS = std::min(params->nth / n_amx, KB / 16);
+            while (KS > 1 && cols * KS > kPartialMax) KS--;
+            KS = std::max(KS, 1);
+        }
+        int n_items = n_amx * KS;
         for (int w = 0; w < nwi; ++w) if (plain(w)) n_items += (int) div_up(dsts[w]->ne[0], (int64_t) 16);
         int ib, ie;
         balance211(n_items, params->nth, params->ith, ib, ie);
-        if (ib >= ie) return;
+        if (ib >= ie && KS == 1) return;
         thread_local std::vector<char> qa_l;
         if (qa_l.size() < (size_t) row_size_A) qa_l.resize(row_size_A);
-        from_float<vec_dot_type>((const float *) src1->data, qa_l.data(), K);
+        if (KS == 1) {
+            from_float<vec_dot_type>((const float *) src1->data, qa_l.data(), K);
+        } else {
+            // only the K ranges of this thread's slices (all of K for a plain-row item)
+            int lo = KB, hi = 0;
+            for (int i = ib; i < ie; ++i) {
+                if (i >= n_amx * KS) { lo = 0; hi = KB; break; }
+                const int ks = i % KS;
+                lo = std::min(lo, (int) ((int64_t) ks * KB / KS));
+                hi = std::max(hi, (int) ((int64_t) (ks + 1) * KB / KS));
+            }
+            if (hi > lo) {
+                from_float<vec_dot_type>((const float *) src1->data + (int64_t) lo * blck_size,
+                                         qa_l.data() + (size_t) lo * sizeof(vec_dot_type), (int64_t) (hi - lo) * blck_size);
+            }
+        }
         auto block = [&](int w, int nb, float * C) {
             const char * B = (const char *) dsts[w]->src[0]->data + PACKED_INDEX(nb * (BN / TILE_N), 0, KB, TILE_SIZE);
             switch (BN) {
@@ -3012,9 +3040,48 @@ static void amx_mm1_fast(const ggml_compute_params * params, struct ggml_tensor 
             }
         };
         float c_g[64], c_u[64];
+        auto blocks = [&](int k) { return plain(k) ? 0 : (int) (dsts[k]->ne[0] / BN); };
+        if (KS > 1) {
+            for (int i = ib; i < ie; ++i) {
+                if (i >= n_amx * KS) {
+                    // plain q8_0 rows, whole K
+                    int nb = i - n_amx * KS, w = 0;
+                    while (!plain(w)) w++;
+                    while (nb >= (int) div_up(dsts[w]->ne[0], (int64_t) 16)) { nb -= (int) div_up(dsts[w]->ne[0], (int64_t) 16); w++; while (!plain(w)) w++; }
+                    const struct ggml_tensor * W = dsts[w]->src[0];
+                    const int r0 = nb * 16, r1 = std::min<int>(r0 + 16, (int) dsts[w]->ne[0]);
+                    for (int r = r0; r < r1; ++r) {
+                        ggml_vec_dot_q8_0_q8_0(K, (float *) dsts[w]->data + r, 0, (const char *) W->data + r * W->nb[1], 0, qa_l.data(), 0, 1);
+                    }
+                    continue;
+                }
+                const int ks = i % KS, gb = i / KS;  // gb: column block over the AMX weights in order
+                const int kb0 = (int) ((int64_t) ks * KB / KS), kb1 = (int) ((int64_t) (ks + 1) * KB / KS);
+                int w = 0, nb = gb;
+                while (nb >= blocks(w)) { nb -= blocks(w); w++; }
+                const char * B = (const char *) dsts[w]->src[0]->data + PACKED_INDEX(nb * (BN / TILE_N), 0, KB, TILE_SIZE);
+                float * C = partial + (size_t) ks * cols + (size_t) gb * BN;
+                switch (BN) {
+                    case 64: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 64, blck_size>::apply(KB, qa_l.data(), B, C, 0, kb0, kb1); break;
+                    case 32: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 32, blck_size>::apply(KB, qa_l.data(), B, C, 0, kb0, kb1); break;
+                    default: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 16, blck_size>::apply(KB, qa_l.data(), B, C, 0, kb0, kb1); break;
+                }
+            }
+            ggml_barrier(params->threadpool);
+            // add the slices: columns shared out over the threads, written to each weight's own output
+            int cb, ce;
+            balance211((int) cols, params->nth, params->ith, cb, ce);
+            int w = 0, c0 = 0;
+            for (int c = cb; c < ce; ++c) {
+                while (c >= c0 + (plain(w) ? 0 : (int) dsts[w]->ne[0])) { c0 += plain(w) ? 0 : (int) dsts[w]->ne[0]; w++; }
+                float acc = 0.0f;
+                for (int k = 0; k < KS; ++k) acc += partial[(size_t) k * cols + c];
+                ((float *) dsts[w]->data)[c - c0] = acc;
+            }
+            return;
+        }
         for (int i = ib; i < ie; ++i) {
             int w = 0, nb = i;
-            auto blocks = [&](int k) { return plain(k) ? 0 : (int) (dsts[k]->ne[0] / BN); };
             while (w < nwi && nb >= blocks(w)) { nb -= blocks(w); w++; }
             if (w == nwi) {
                 // plain q8_0 rows
