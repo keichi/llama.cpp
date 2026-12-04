@@ -17,6 +17,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -1427,6 +1428,26 @@ void llm_graph_result::reset() {
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+    // LLAMA_DBG_INPUTS=1: report input tensors whose memory overlaps another input's (set_input of one would
+    // overwrite the other)
+    static const bool dbg_inputs = getenv("LLAMA_DBG_INPUTS") && atoi(getenv("LLAMA_DBG_INPUTS")) != 0;
+    if (dbg_inputs) {
+        std::vector<const ggml_tensor *> ts;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_compute.get()); t; t = ggml_get_next_tensor(ctx_compute.get(), t)) {
+            if ((t->flags & GGML_TENSOR_FLAG_INPUT) && t->data && t->view_src == nullptr) {
+                ts.push_back(t);
+            }
+        }
+        std::sort(ts.begin(), ts.end(), [](const ggml_tensor * a, const ggml_tensor * b) { return a->data < b->data; });
+        for (size_t i = 1; i < ts.size(); ++i) {
+            const char * a_end = (const char *) ts[i-1]->data + ggml_nbytes(ts[i-1]);
+            if ((const char *) ts[i]->data < a_end) {
+                LLAMA_LOG_WARN("%s: input %s [%p, +%zu) overlaps input %s [%p, +%zu) (ubatch %u tokens)\n", __func__,
+                        ts[i-1]->name, ts[i-1]->data, ggml_nbytes(ts[i-1]), ts[i]->name, ts[i]->data, ggml_nbytes(ts[i]),
+                        ubatch->n_tokens);
+            }
+        }
+    }
     for (auto & input : inputs) {
         input->set_input(ubatch);
     }
