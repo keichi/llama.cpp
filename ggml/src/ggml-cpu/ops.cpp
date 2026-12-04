@@ -8996,6 +8996,43 @@ static void ggml_compute_forward_top_k_f32(
 
     int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
 
+    // one long row (MTP draft: top-k of 248,320 logits) on many threads: each thread takes the top-k of its
+    // chunk, then thread 0 picks the top-k of those candidates. GGML_CPU_TOPK_SPLIT=0 disables (A/B: topksplit)
+    static const int split_env = getenv("GGML_CPU_TOPK_SPLIT") ? atoi(getenv("GGML_CPU_TOPK_SPLIT")) : 1;
+    if (nr == 1 && nth > 1 && ne00 >= 16384 && (int64_t) top_k * nth <= ne00 && ggml_cpu_ab_pick("topksplit", split_env)) {
+        const float * src_data = (const float *) src0->data;
+        const int64_t j0 = ne00 * ith / nth, j1 = ne00 * (ith + 1) / nth;
+        const int64_t k = std::min<int64_t>(top_k, j1 - j0);
+        for (int64_t j = j0; j < j1; j++) {
+            tmp[j - j0] = (int32_t) j;
+        }
+        std::partial_sort(tmp, tmp + k, tmp + (j1 - j0), cmp_top_k{src_data});
+        for (int64_t j = k; j < top_k; j++) {
+            tmp[j] = -1;
+        }
+        ggml_barrier(params->threadpool);
+        if (ith == 0) {
+            int64_t n = top_k;  // thread 0's own candidates are tmp[0, top_k)
+            for (int t = 1; t < nth; t++) {
+                const int32_t * c = (const int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * t;
+                for (int64_t j = 0; j < top_k; j++) {
+                    if (c[j] >= 0) tmp[n++] = c[j];
+                }
+            }
+            int64_t m = 0;
+            for (int64_t j = 0; j < n; j++) {
+                if (tmp[j] >= 0) tmp[m++] = tmp[j];
+            }
+            std::partial_sort(tmp, tmp + top_k, tmp + m, cmp_top_k{src_data});
+            int32_t * dst_data = (int32_t *) dst->data;
+            std::copy(tmp, tmp + top_k, dst_data);
+            if (top_k > 1) {
+                std::swap(dst_data[0], dst_data[1]);
+            }
+        }
+        return;
+    }
+
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
