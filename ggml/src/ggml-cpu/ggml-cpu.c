@@ -597,17 +597,54 @@ static void ggml_cpu_gbarrier(struct ggml_cpu_gbar * b, int n) {
     atomic_thread_fence(memory_order_seq_cst);
 }
 
+// two-level barrier (GGML_CPU_BAR2, default on; A/B: bar2): threads [8k, 8k+8) count on their own line, the last of
+// each such set counts on the top line, and the last of those releases everyone through the top phase. With one
+// counter line, 64 threads serialize 64 atomic adds on it: 14.5 us per barrier vs 4.7 us (scripts/barrier_bench.c,
+// 143331; the OpenMP barrier is 13-15 us). Thread i must call it with ith = i, threads [0, n).
+#define GGML_CPU_BAR2_G 8
+struct ggml_cpu_tbar { struct ggml_cpu_gbar sub[GGML_MAX_N_THREADS / GGML_CPU_BAR2_G + 1]; struct ggml_cpu_gbar top; };
+static struct ggml_cpu_tbar ggml_cpu_tbar[3];  // group A, all threads (group mode), whole pool (plain loop)
+static _Thread_local int ggml_cpu_ith = 0;
+static int ggml_cpu_bar2_env = -1, ggml_cpu_bar2_now = 0;
+static void ggml_cpu_tbarrier(struct ggml_cpu_tbar * b, int ith, int n) {
+    const int G = GGML_CPU_BAR2_G;
+    const int ph = atomic_load_explicit(&b->top.phase, memory_order_relaxed);
+    const int gi = ith / G, ng = (n + G - 1) / G, gn = gi == ng - 1 ? n - gi * G : G;
+    struct ggml_cpu_gbar * s = &b->sub[gi];
+    if (atomic_fetch_add_explicit(&s->count, 1, memory_order_seq_cst) == gn - 1) {
+        atomic_store_explicit(&s->count, 0, memory_order_relaxed);
+        if (atomic_fetch_add_explicit(&b->top.count, 1, memory_order_seq_cst) == ng - 1) {
+            atomic_store_explicit(&b->top.count, 0, memory_order_relaxed);
+            atomic_fetch_add_explicit(&b->top.phase, 1, memory_order_seq_cst);
+            return;
+        }
+    }
+    while (atomic_load_explicit(&b->top.phase, memory_order_relaxed) == ph) {
+        ggml_thread_cpu_relax();
+    }
+    atomic_thread_fence(memory_order_seq_cst);
+}
+
 void ggml_barrier(struct ggml_threadpool * tp) {
     if (ggml_cpu_solo) {
         return;
     }
     if (ggml_cpu_grp) {
         const int nt = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
-        ggml_cpu_gbarrier(&ggml_cpu_gbar[ggml_cpu_grp - 1], ggml_cpu_grp == 1 ? ggml_cpu_grp_now : nt);
+        const int n = ggml_cpu_grp == 1 ? ggml_cpu_grp_now : nt;
+        if (ggml_cpu_bar2_now && n > GGML_CPU_BAR2_G) {
+            ggml_cpu_tbarrier(&ggml_cpu_tbar[ggml_cpu_grp - 1], ggml_cpu_ith, n);
+        } else {
+            ggml_cpu_gbarrier(&ggml_cpu_gbar[ggml_cpu_grp - 1], n);
+        }
         return;
     }
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
+        return;
+    }
+    if (ggml_cpu_bar2_now && n_threads > GGML_CPU_BAR2_G) {
+        ggml_cpu_tbarrier(&ggml_cpu_tbar[2], ggml_cpu_ith, n_threads);
         return;
     }
 
@@ -3616,6 +3653,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #else
     set_numa_thread_affinity(state->ith);
 #endif
+    ggml_cpu_ith = state->ith;
 
 #if defined(__SSE__)
     // GGML_CPU_FTZ=1: denormals flushed to zero (FTZ | DAZ) while this thread computes the graph (A/B: ftz)
@@ -3977,6 +4015,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     // group A/B: "off" keeps the groups but treats no node as big, i.e. only the first A threads work
     ggml_cpu_grp_now   = ggml_cpu_grp_a;
     ggml_cpu_big_now   = ggml_cpu_ab_pick("group", 1) ? ggml_cpu_big_bytes : LONG_MAX;
+    if (ggml_cpu_bar2_env < 0) { const char * e = getenv("GGML_CPU_BAR2"); ggml_cpu_bar2_env = e ? atoi(e) : 1; }
+    ggml_cpu_bar2_now  = ggml_cpu_ab_pick("bar2", ggml_cpu_bar2_env);
     if (opprof_on < 0) { opprof_on = getenv("GGML_CPU_OPPROF") ? MAX(1, atoi(getenv("GGML_CPU_OPPROF"))) : 0; if (opprof_on) { atexit(opprof_dump_w); atexit(opprof_dump); atexit(opprof_dump_big); } }
     ggml_cpu_init();
 
