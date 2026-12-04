@@ -668,7 +668,19 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    // trimmed draft head (as upstream #31037, LLAMA_MTP_DRAFT_VOCAB=K, a multiple of 64): logits of the first K token
+    // ids only (lowest ids, roughly the most frequent), the rest -inf. The AMX layout keeps each block of output rows
+    // contiguous, so the first K rows are a byte prefix of the packed weight and a view reads them without a copy.
+    // The target model verifies every drafted token, so only the acceptance can change
+    static const int64_t trim = getenv("LLAMA_MTP_DRAFT_VOCAB") ? atoll(getenv("LLAMA_MTP_DRAFT_VOCAB")) : 0;
+    if (trim > 0 && trim % 64 == 0 && trim < model.output->ne[1] && !model.output_s) {
+        ggml_tensor * w = ggml_view_2d(ctx0, model.output, model.output->ne[0], trim, model.output->nb[1], 0);
+        cur = build_lora_mm(w, cur);
+        ggml_tensor * rest = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.output->ne[1] - trim, cur->ne[1]);
+        cur = ggml_concat(ctx0, cur, ggml_fill(ctx0, rest, -INFINITY), 0);
+    } else {
+        cur = build_lora_mm(model.output, cur, model.output_s);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
