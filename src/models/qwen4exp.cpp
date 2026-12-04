@@ -247,6 +247,17 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             }
         };
 
+        // the converter merges hc_down [hc_lr] and hc_inject [hc] into one weight, but [hc_lr | hc] rows (260) are not a
+        // multiple of 32, so the CPU AMX path refuses it and the generic one ran it (2 ms per token). Load the two
+        // parts apart again: hc_down then takes AMX and hc_inject the skinny f32 path. LLAMA_HC_SPLIT=0 keeps the merge
+        static const bool hc_split = !getenv("LLAMA_HC_SPLIT") || atoi(getenv("LLAMA_HC_SPLIT")) != 0;
+        if (hc_split && !(flags & TENSOR_SKIP) && (hc_lr + hc) % 32 != 0 && hc_lr % 32 == 0) {
+            ml.split_rows(tn(LLM_TENSOR_HC_ATTN_DOWN_INJECT, "weight", il).str(),
+                          tn(LLM_TENSOR_HC_ATTN_DOWN, "weight", il).str(), hc_lr, tn(LLM_TENSOR_HC_ATTN_INJECT, "weight", il).str());
+            ml.split_rows(tn(LLM_TENSOR_HC_FFN_DOWN_INJECT, "weight", il).str(),
+                          tn(LLM_TENSOR_HC_FFN_DOWN, "weight", il).str(), hc_lr, tn(LLM_TENSOR_HC_FFN_INJECT, "weight", il).str());
+        }
+
         // two HC modules per layer: before the token mixer, before the MoE
         layer.hc_attn_norm   = create_tensor(tn(LLM_TENSOR_HC_ATTN_NORM,   "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
         layer.hc_attn_up     = create_tensor(tn(LLM_TENSOR_HC_ATTN_UP,     "weight", il), { hc_lr, hc_dim }, flags);

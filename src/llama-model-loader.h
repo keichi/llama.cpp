@@ -35,6 +35,8 @@ struct llama_model_loader {
 
         ggml_tensor * tensor;
 
+        llama_tensor_weight(uint16_t idx, size_t offs, ggml_tensor * tensor) : idx(idx), offs(offs), tensor(tensor) {}
+
         llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
             const int tensor_idx = gguf_find_tensor(gguf_ctx,  ggml_get_name(tensor));
             if (tensor_idx < 0) {
@@ -122,6 +124,8 @@ struct llama_model_loader {
     llama_mmaps mappings;
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
+    // metadata of the tensors split_rows makes
+    ggml_context_ptr ctx_split;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 
@@ -231,6 +235,10 @@ struct llama_model_loader {
             const std::vector<int64_t> & ne,
             bool required,
             bool allow_reshape) const;
+
+    // Registers rows [0, n_a) of the 2D weight `name` as `name_a` and the remaining rows as `name_b`, reading the same
+    // file bytes (a row of a 2D weight is contiguous), and drops `name`. False if `name` is not a 2D weight of the file.
+    bool split_rows(const std::string & name, const std::string & name_a, int64_t n_a, const std::string & name_b);
 
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
