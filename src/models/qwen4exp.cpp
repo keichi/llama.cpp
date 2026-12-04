@@ -719,8 +719,16 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+        // a graph that selects nowhere does not read the selection inputs, and the scheduler does not keep unread
+        // inputs allocated: their stale addresses can overlap live inputs (the f16 -inf of pool_mask overwrote
+        // rs_s_copy), so they are not written then
+        if (sel_used) {
+            mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
+                                  ubatch, new_pool_pos);
+        } else {
+            mctx->set_input_kpool(nullptr, nullptr, nullptr, nullptr, nullptr, new_pool_idxs, new_pool_rep,
+                                  ubatch, new_pool_pos);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -763,6 +771,8 @@ public:
     // with at most sel_all_max complete pools every visible cell is selected (-1: always score and select)
     int64_t sel_all_max = -1;
     bool    sel_all     = false;
+    // some layer of this graph selects, i.e. reads pool_cells, pool_idxs, pool_mask and tail_idxs
+    bool    sel_used    = false;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -874,6 +884,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (inp_kpool->sel_all && il < (int) hparams.n_layer()) {
         return nullptr;
     }
+    inp_kpool->sel_used = true;
 
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
