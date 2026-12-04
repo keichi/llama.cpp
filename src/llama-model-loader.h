@@ -240,10 +240,6 @@ struct llama_model_loader {
     // file bytes (a row of a 2D weight is contiguous), and drops `name`. False if `name` is not a 2D weight of the file.
     bool split_rows(const std::string & name, const std::string & name_a, int64_t n_a, const std::string & name_b);
 
-    // If weight `name_b` (2D, or 1D = one row) directly follows the 2D weight `name_a` in the same file, with the same
-    // type and row size, registers `name_a` as both ([ne0, ne1_a + ne1_b], the same file bytes) and drops `name_b`.
-    bool merge_rows(const std::string & name_a, const std::string & name_b);
-
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);

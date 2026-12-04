@@ -1157,35 +1157,6 @@ bool llama_model_loader::split_rows(const std::string & name, const std::string 
     return true;
 }
 
-bool llama_model_loader::merge_rows(const std::string & name_a, const std::string & name_b) {
-    const auto ia = weights_map.find(name_a);
-    const auto ib = weights_map.find(name_b);
-    if (ia == weights_map.end() || ib == weights_map.end()) {
-        return false;
-    }
-    const llama_tensor_weight wa = ia->second, wb = ib->second;
-    const ggml_tensor * a = wa.tensor, * b = wb.tensor;
-    if (ggml_n_dims(a) != 2 || ggml_n_dims(b) > 2 || a->type != b->type || a->ne[0] != b->ne[0] ||
-            wa.idx != wb.idx || wb.offs != wa.offs + ggml_nbytes(a)) {
-        return false;
-    }
-    if (!ctx_split) {
-        ggml_init_params params = {
-            /*.mem_size   =*/ ggml_tensor_overhead()*1024,
-            /*.mem_buffer =*/ nullptr,
-            /*.no_alloc   =*/ true,
-        };
-        ctx_split.reset(ggml_init(params));
-    }
-    ggml_tensor * m = ggml_new_tensor_2d(ctx_split.get(), a->type, a->ne[0], a->ne[1] + b->ne[1]);
-    ggml_set_name(m, name_a.c_str());
-    weights_map.erase(ia);
-    weights_map.erase(ib);
-    weights_map.emplace(name_a, llama_tensor_weight(wa.idx, wa.offs, m));
-    n_tensors -= 1;
-    return true;
-}
-
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
