@@ -1349,6 +1349,20 @@ int32_t llama_memory_recurrent_context::get_rs_z() const {
     return is_full ? 0 : mem->rs_z;
 }
 
+bool llama_memory_recurrent_context::get_rs_in_place() const {
+    // as upstream 7b74cb92d: rollback snapshots, zeroed states and extra states go through the gather
+    static const bool env = !getenv("LLAMA_RS_IN_PLACE") || atoi(getenv("LLAMA_RS_IN_PLACE")) != 0;
+    if (!env || is_full || mem->n_rs_seq != 0 || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
+        return false;
+    }
+    for (uint32_t i = 0; i < mem->n; ++i) {
+        if (mem->cells[mem->head + i].src0 != (int32_t) (mem->head + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 uint32_t llama_memory_recurrent_context::get_size() const {
     return mem->size;
 }

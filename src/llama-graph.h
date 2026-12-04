@@ -298,6 +298,9 @@ public:
     // used in view offsets, need to match for valid graph reuse
     uint32_t head;
     int32_t rs_z;
+
+    // the states are read from the cache (no gather), see llama_memory_recurrent_context::get_rs_in_place
+    bool rs_in_place = false;
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
