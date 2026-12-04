@@ -160,7 +160,7 @@ int main(int argc, char ** argv) {
     const auto t_dec_start = ggml_time_us();
 
     // host-side split of the decode loop (us): draft generation, target verify, speculative process, sampling, rest
-    int64_t t_draft = 0, t_verify = 0, t_spec = 0, t_sample = 0, n_steps = 0;
+    int64_t t_draft = 0, t_verify = 0, t_spec = 0, t_sample = 0, n_steps = 0, t_pos = 0, t_rm_tgt = 0, t_rm_dft = 0, t_print = 0;
 
     while (true) {
         // generate or reuse draft tokens
@@ -171,10 +171,12 @@ int main(int argc, char ** argv) {
         // from a cache or lookup tables.
         //
         if (draft.empty()) {
+            const int64_t t_p0 = ggml_time_us();
             ckpt.update_pos(
                     prompt_tgt.size(),
                     llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), seq_id),
                     llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), seq_id));
+            t_pos += ggml_time_us() - t_p0;
 
             if (use_ckpt_dft) {
                 ckpt.update_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -313,6 +315,7 @@ int main(int argc, char ** argv) {
         // this is the standard token post-processing that we normally do
         // in this case, we do it for a group of accepted tokens at once
         //
+        const int64_t t_pr0 = ggml_time_us();
         for (size_t i = 0; i < ids.size(); ++i) {
             prompt_tgt.push_back(id_last);
 
@@ -332,6 +335,7 @@ int main(int argc, char ** argv) {
             }
         }
 
+        t_print += ggml_time_us() - t_pr0;
         LOG_DBG("accepted %d/%d draft tokens, the last target token is: (%d)\n", (int) ids.size() - 1, (int) draft.size(), id_last);
 
         // clear the draft since it has been consumed
@@ -340,10 +344,14 @@ int main(int argc, char ** argv) {
         {
             LOG_DBG("clear kv cache from any extra tokens, n_past = %d\n", n_past);
 
+            const int64_t t_r0 = ggml_time_us();
             llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, n_past, -1);
+            const int64_t t_r1 = ggml_time_us();
+            t_rm_tgt += t_r1 - t_r0;
 
             if (ctx_dft) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, n_past, -1);
+                t_rm_dft += ggml_time_us() - t_r1;
             }
         }
 
@@ -358,6 +366,8 @@ int main(int argc, char ** argv) {
         LOG_INF("step split (ms per step, %lld steps): draft %.2f | verify %.2f | spec process %.2f | sample %.2f | rest %.2f | total %.2f\n",
                 (long long) n_steps, t_draft / ns / 1e3, t_verify / ns / 1e3, t_spec / ns / 1e3, t_sample / ns / 1e3,
                 (tot - t_draft - t_verify - t_spec - t_sample) / ns / 1e3, tot / ns / 1e3);
+        LOG_INF("rest split (ms per step): pos_min/max %.2f | seq_rm tgt %.2f | seq_rm dft %.2f | print %.2f\n",
+                t_pos / ns / 1e3, t_rm_tgt / ns / 1e3, t_rm_dft / ns / 1e3, t_print / ns / 1e3);
     }
 
     const int n_input = inp.size();
