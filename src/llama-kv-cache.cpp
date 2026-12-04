@@ -422,9 +422,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
 
+        // cells past the last used one are empty (pos -1, outside [p0, p1)): stop there instead of scanning the
+        // whole context (2.7 ms per call at the default 262144 cells, three calls per speculative step)
         uint32_t new_head = cells.size();
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
+        for (uint32_t i = 0, n = cells.used_max_p1(); i < n; ++i) {
             if (!cells.pos_in(i, p0, p1)) {
                 continue;
             }
@@ -448,7 +450,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
             uint32_t new_head = cells.size();
 
-            for (uint32_t i = 0; i < cells.size(); ++i) {
+            for (uint32_t i = 0, n = cells.used_max_p1(); i < n; ++i) {
                 if (!cells.pos_in(i, p0, p1)) {
                     continue;
                 }
