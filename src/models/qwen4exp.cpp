@@ -309,11 +309,19 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             return;
         }
 
-        layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
+        // the router [n_expert] and the shared-expert gate [1] read the same input and lie next to each other in the
+        // file (both f32): load them as one [n_embd, n_expert + 1] weight, so decode computes both in one matmul
+        // (one barrier, 10 us per layer). LLAMA_ROUTER_MERGE=0 keeps them apart
+        static const bool router_merge = !getenv("LLAMA_ROUTER_MERGE") || atoi(getenv("LLAMA_ROUTER_MERGE")) != 0;
+        const bool merged_router = router_merge && !(flags & TENSOR_SKIP) &&
+            ml.merge_rows(tn(LLM_TENSOR_FFN_GATE_INP, "weight", il).str(), tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il).str());
+        layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert + (merged_router ? 1 : 0) }, flags);
         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
         create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
 
-        layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
+        if (!merged_router) {
+            layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
+        }
         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
         layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", il), { n_embd, n_ff_shexp }, flags);
         layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", il), { n_ff_shexp, n_embd }, flags);
@@ -1307,6 +1315,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         };
     }
 
+    // router merged with the shared-expert gate at load (row n_expert): one matmul for few tokens; for prefill two
+    // matmuls on views of the weight, so the router keeps its [n_embd, n_expert] shape (AMX f32 path)
+    ggml_tensor * logits_in    = nullptr;
+    ggml_tensor * shared_logit = nullptr;
+    if (layer.ffn_gate_inp->ne[1] == n_expert + 1) {
+        ggml_tensor * w  = layer.ffn_gate_inp;
+        const int64_t nt = cur->ne[1];
+        if (nt <= 8) {
+            ggml_tensor * all = build_lora_mm(w, cur);  // [n_expert + 1, nt]
+            logits_in    = ggml_view_2d(ctx0, all, n_expert, nt, all->nb[1], 0);
+            // one token: the view is contiguous already
+            logits_in    = nt == 1 ? logits_in : ggml_cont(ctx0, logits_in);
+            shared_logit = ggml_view_2d(ctx0, all, 1, nt, all->nb[1], n_expert*ggml_element_size(all));
+        } else {
+            logits_in    = build_lora_mm(ggml_view_2d(ctx0, w, w->ne[0], n_expert, w->nb[1], 0), cur);
+            shared_logit = build_lora_mm(ggml_view_2d(ctx0, w, w->ne[0], 1, w->nb[1], n_expert*w->nb[1]), cur);
+        }
+        cb(logits_in, "ffn_moe_logits", il);
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1318,7 +1346,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, model.layers[il].ffn_gate_up_exps,
+            logits_in, model.layers[il].ffn_gate_up_exps,
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
             model.layers[il].ffn_down_exps_s);
@@ -1337,7 +1365,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         cb(ffn_shexp, "ffn_shexp", il);
 
         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+        ggml_tensor * shared_gate = shared_logit ? shared_logit : build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
         cb(shared_gate, "shared_expert_gate", il);
 
         shared_gate = ggml_sigmoid(ctx0, shared_gate);
