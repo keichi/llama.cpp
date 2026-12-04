@@ -5531,6 +5531,11 @@ static void ggml_compute_forward_get_rows_f32(
         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
         const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
+        if (i01 < 0 || i01 >= ne01) {
+            fprintf(stderr, "get_rows_f32: %s = get_rows(%s, %s [%s]): index %lld at (%lld, %lld, %lld) outside [0, %lld)\n",
+                    dst->name, src0->name, src1->name, ggml_op_name(src1->op), (long long) i01,
+                    (long long) i10, (long long) i11, (long long) i12, (long long) ne01);
+        }
         GGML_ASSERT(i01 >= 0 && i01 < ne01);
 
         ggml_vec_cpy_f32(c1 - c0,
